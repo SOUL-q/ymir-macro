@@ -14,20 +14,129 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import types
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
 from tkinter import filedialog, messagebox, ttk
 
 import cv2
-import keyboard
 import mss
 import numpy as np
-import pydirectinput
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+
+
+class _MacKeyboard:
+    """The few functions of the `keyboard` library this macro uses, on macOS (built on pynput).
+    `keyboard` itself needs root there; this only needs the Accessibility / Input Monitoring
+    permission. Key names are given in the keyboard library's style ('left shift', 'f8', ...)."""
+    NAMES = {"shift": "left shift", "shift_l": "left shift", "shift_r": "right shift",
+             "ctrl": "left ctrl", "ctrl_l": "left ctrl", "ctrl_r": "right ctrl",
+             "alt": "left alt", "alt_l": "left alt", "alt_r": "right alt", "alt_gr": "right alt",
+             "cmd": "left windows", "cmd_l": "left windows", "cmd_r": "right windows",
+             "caps_lock": "caps lock", "page_up": "page up", "page_down": "page down",
+             "print_screen": "print screen", "num_lock": "num lock", "scroll_lock": "scroll lock",
+             "esc": "esc", "enter": "enter", "space": "space", "tab": "tab"}
+
+    def __init__(self):
+        self._listener = None
+        self._pk = None
+        self._entries = {}          # id -> (kind, spec, handler)
+        self._next = 1
+        self._down = set()          # names of the keys that are down now (modifiers without side)
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _base(name):
+        for side in ("left ", "right "):
+            if name.startswith(side):
+                return name[len(side):]
+        return name
+
+    def _name(self, key):
+        if isinstance(key, self._pk.Key):
+            return self.NAMES.get(key.name, key.name.replace("_", " "))
+        ch = getattr(key, "char", None)
+        return ch.lower() if ch else None
+
+    def _ensure(self):
+        if self._listener is None:
+            from pynput import keyboard as pk      # imported late: only needed on macOS
+            self._pk = pk
+            self._listener = pk.Listener(on_press=self._on_press, on_release=self._on_release)
+            self._listener.daemon = True
+            self._listener.start()
+
+    def _on_press(self, key):
+        name = self._name(key)
+        if not name:
+            return
+        base = self._base(name)
+        self._down.add(base)
+        event = types.SimpleNamespace(name=name, is_keypad=False)
+        with self._lock:
+            entries = list(self._entries.values())
+        for kind, spec, handler in entries:
+            try:
+                if kind == "key" and spec == name:
+                    handler(event)
+                elif kind == "combo" and base in spec and spec <= self._down:
+                    handler()
+                elif kind == "any":
+                    handler(event)
+            except Exception:  # noqa: BLE001  (never let a callback kill the listener thread)
+                pass
+
+    def _on_release(self, key):
+        name = self._name(key)
+        if name:
+            self._down.discard(self._base(name))
+
+    def _add(self, kind, spec, handler):
+        self._ensure()
+        with self._lock:
+            hid = self._next
+            self._next += 1
+            self._entries[hid] = (kind, spec, handler)
+        return hid
+
+    def add_hotkey(self, combo, handler):
+        return self._add("combo", {self._base(k.strip().lower()) for k in combo.split("+")}, handler)
+
+    def on_press_key(self, key, handler):
+        return self._add("key", str(key).lower(), handler)
+
+    def on_press(self, handler):
+        return self._add("any", None, handler)
+
+    def remove_hotkey(self, hid):
+        self.unhook(hid)
+
+    def unhook(self, hid):
+        with self._lock:
+            self._entries.pop(hid, None)
+
+    def unhook_all(self):
+        with self._lock:
+            self._entries.clear()
+        if self._listener is not None:
+            self._listener.stop()
+            self._listener = None
+
+
+if IS_WIN:
+    import keyboard
+    import pydirectinput
+else:
+    import pyautogui as pydirectinput       # same keyDown / keyUp / moveTo / moveRel / click calls
+    keyboard = _MacKeyboard()
 
 # ----------------------------- SETTINGS ---------------------------------
-VERSION = "v1.4.0"        # release version tag
+VERSION = "v1.4.1"        # release version tag
                           # (shown in the footer, next to "Always on top")
 
 # --- Update checker (footer > Updates) ---
@@ -64,6 +173,8 @@ FORCE_SCALE = None        # None = automatic (screen height / 1080). Set e.g. 1.
 SCALE_THRESHOLD_RELAX = 0.05   # on a non-1080p screen every match threshold is lowered by this much
                                # (scaling the picture blurs it a little, so scores come out lower)
 AFTER_CLICK_DELAY = 7     # seconds of doing NOTHING right after clicking retry
+RETRY_CLICK_TIME = 0.8     # the retry button is clicked over and over this long (not just once)
+RETRY_CLICK_INTERVAL = 0.1  # pause between those clicks
 RETRY_CONFIRM_DELAY = 0.4 # re-check this long after first sighting (buttons fade in)
 SAVE_CLICK_DEBUG = False   # saves last_retry_click.png showing exactly where it clicked
 
@@ -98,6 +209,9 @@ def active_loot_kinds():
 LOOT_THRESHOLD = 0.75     # lower it if loot is missed, raise it if you get false hits
 LOOT_SCAN_TIME = 1.0      # seconds spent looking (items can fade in) before clicking retry
 LOOT_SCAN_STEP = 0.25     # seconds between looks during that time
+LOOT_FIX_SCALES = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15,
+                   1.2, 1.3, 1.4, 1.5, 1.65, 1.8, 2.0]   # "Fix loot tracking": icon sizes tried
+LOOT_FIX_RELAX = 0.05     # "Fix loot tracking": loot threshold is this much lower (resized icons are blurrier)
 LOW_LOOT_SCAN_TIME = 3.0  # low quality only: the loot is looked for ONLY during this many seconds
                           # right after the retry click (nothing is looked for before the click)
 SAVE_LOOT_DEBUG = False    # saves last_end_scan.png with boxes around the result + loot found
@@ -122,7 +236,7 @@ ABILITY4_COOLDOWN_MARGIN = 0.3     # tiny extra, so ability 4 is surely off cool
 MISSION_TIMEOUT = 120.0     # DEFAULT failsafe time (2 min); the live value is in Settings > Configs > Failsafe
 MIN_FAILSAFE_SECONDS = 10   # the failsafe time can't be set lower than this
 MAX_FAILSAFE_MINUTES = 60
-RESCUE_CLICK_DELAY = 0.5    # seconds between the clicks on the middle of the screen
+RESCUE_CLICK_DELAY = 0.5    # seconds between the failsafe clicks
 # Before clicking, the character is forced to look at the ground: press ctrl, move the mouse down
 # for LOOK_DOWN_TIME seconds, press ctrl again.
 # Before that look-down, ability 2 is ALWAYS spammed for STILL_SHIFTED_SPAM_TIME (it ejects the
@@ -134,6 +248,8 @@ STILL_SHIFTED_SPAM_INTERVAL = 0.1    # seconds between those ability 2 presses
 STILL_SHIFTED_WAIT_START = 2.0       # the wait below starts this many seconds after the spam started
 STILL_SHIFTED_WAIT = 15.0            # wait this long before looking down
 DEBUG_RESCUE_KEY = "f3+k"            # DEBUG: F3+K triggers the stuck-mission rescue by hand (remove later)
+LOOK_UP_TIME = 0.5          # missions: the look up at the very start (ctrl, mouse up, ctrl) takes this long in total
+LOOK_UP_PIXELS = 150        # ... and moves the mouse up this many pixels in total
 LOOK_DOWN_KEY = "ctrl"
 LOOK_DOWN_TIME = 2.0        # seconds the mouse is moved down
 LOOK_DOWN_STEP = 0.01       # seconds between two small downward mouse movements
@@ -152,6 +268,7 @@ LOW_FOLDER = "low quality fix"   # inside the image folder: the low graphics loo
 # --- Mission routine timings ---
 AFTER_ABILITY_DELAY = 0.6        # pause after ability 3 / 4
 AFTER_STRAFE_DELAY = 0.3         # Shiki: pause after the strafe, before ability 3
+BLOOD_STRAFE_LEFT_TIME = 8.0     # Blood Awakening: A is held this long after the movement, before the shift
 AFTER_STRAFE_DELAY_FAST = 0.0    # Universal / Blood Awakening: go straight to ability 3 / 5 after the strafe
 AFTER_ABILITY2_DELAY = 1.5       # pause after ability 2, before the dash sequence starts
 DOUBLE_TAP_GAP = (0.06, 0.12)    # seconds between the two presses of ONE dash/strafe
@@ -200,7 +317,7 @@ SHIKI_ABILITY4_SPAM_TIME = 2.0       # spam ability 4 this long once the icon is
 SHIKI_ABILITY4_SPAM_INTERVAL = 0.1   # seconds between those ability 4 presses
 
 # --- Movement (every config): dashing copied from a recorded macro, Space spammed non-stop ---
-UNIVERSAL_DASH_TIME = 8.1         # seconds of spamming
+UNIVERSAL_DASH_TIME = 14.0        # seconds of spamming
 UNIVERSAL_DASH_HOLD = (0.065, 0.09)  # how long each Space press is held
 UNIVERSAL_DASH_PRESS_GAP = (0.05, 0.08)  # pause between two presses
 UNIVERSAL_ABILITY4_SPAM_TIME = 3.0      # Universal: spam ability 4 this long after looking down
@@ -257,6 +374,8 @@ RAID_CHEST_CLICK_INTERVAL = 0.1
 RAID_FINISH_WAIT = 30.0          # ... then the macro waits (at most) this long for the finish button to show again ("Opening chest")
 RAID_FINISH_CLICK_TIME = 2.0     # the finish button is clicked over and over this long
 RAID_FINISH_CLICK_INTERVAL = 0.1
+RAID_FAILSAFE_AFTER_SEQUENCE = 180.0   # raid failsafe (fixed, not the Failsafe timer): this long after the shifting + waiting sequence ...
+RAID_FAILSAFE_MAX_TIME = 300.0         # ... or when the raid has lasted this long (5 min), whichever comes first
 RAID_FINISH_LOOK = 0.1          # seconds between two looks for the finish button while a chest opens (not editable)
 RAID_LOOP_DELAY = 0.02           # seconds between two checks while waiting during a raid (not editable)
 RAID_LOOK_INTERVAL = 0.05        # seconds between two looks for the skip / finish button (not editable)
@@ -314,6 +433,12 @@ def _shift_fields():
 CONFIG_SECTIONS = ("Movement",) + FAMILIES
 CONFIG_FIELDS = {
     "Movement": [
+        _f("look_up", "Look up at the start", "bool", False, 0, 1, "Look up",
+           "Missions: the very first thing - ctrl, the mouse moves up a bit, ctrl again."),
+        _f("look_up_time", "Look up total time", "sec", LOOK_UP_TIME, 0.2, 5, "Look up",
+           "The whole look up (both ctrl presses and the mouse move) takes this long."),
+        _f("look_up_pixels", "Look up amount", "pix", LOOK_UP_PIXELS, 1, 2000, "Look up",
+           "How far the mouse moves up, in pixels (relative movement, works in a locked mouse)."),
         _f("after_ability2", "Wait after ability 2", "sec", AFTER_ABILITY2_DELAY, 0, 30, "Start",
            "Nothing else happens during this wait, then the dashing starts."),
         _f("dash_time", "Dash spam time", "sec", UNIVERSAL_DASH_TIME, 0, 60, "Dashing",
@@ -324,6 +449,10 @@ CONFIG_FIELDS = {
            "Pause between two presses (min - max, random in between)."),
         _f("tap_gap", "Strafe double-tap gap", "range", DOUBLE_TAP_GAP, 0, 1, "Strafe",
            "Pause between the two presses of one strafe, like A-A (min - max)."),
+        _f("retry_click_time", "Retry click spam time", "sec", RETRY_CLICK_TIME, 0.05, 10, "Retry button",
+           "The retry button is clicked over and over this long instead of once."),
+        _f("retry_click_interval", "Retry click interval", "sec", RETRY_CLICK_INTERVAL, 0.02, 2,
+           "Retry button", "Pause between those clicks."),
     ],
     "Shiki": [
         _skip_ability2_field(),
@@ -368,8 +497,11 @@ CONFIG_FIELDS = {
     "Blood Awakening": [
         _skip_ability2_field(),
         _fast_mode_field(),
-        _f("after_strafe", "Wait after strafe", "sec", AFTER_STRAFE_DELAY_FAST, 0, 10, "Start of the shift",
-           "Pause between the strafe and the ability 5 shift."),
+        _f("strafe_left_time", "Strafe left time", "sec", BLOOD_STRAFE_LEFT_TIME, 0, 60, "Start of the shift",
+           "After the movement, A is strafed (double-tapped over and over, like Shiki's buying time) "
+           "this long, then the ability 5 shift starts. 0 = off."),
+        _f("strafe_gap", "Gap between strafes", "range", STRAFE_DELAY, 0, 5, "Start of the shift",
+           "Random pause between two strafes while strafing left."),
     ] + _shift_fields(),
     "Female Raid": [
         _f("chest1", "Chest 1", "spot", None, 0, 20000, "Chests",
@@ -428,13 +560,15 @@ CONFIG_FIELDS = {
     ],
 }
 CONFIG_INDEX = {sec: {f[0]: f for f in fields} for sec, fields in CONFIG_FIELDS.items()}
+# fields that live in Settings > Configs instead of the Edit configs window (still saved in the same place)
+CONFIG_HIDDEN = {"Female Raid": ("chest1", "chest2")}
 CONFIG_BADGES = dict(FAMILY_BADGES, Movement=("M", "#a78bfa", "#1a1033"))   # purple M
 CONFIG_INFO = {
     "Movement": "Used by every config: the wait after ability 2, the dashing and the strafe.",
     "Shiki": "Used while the Shiki abilities are selected.",
     "Universal": "Used while the Universal abilities are selected.",
     "Blood Awakening": "Used while the Blood Awakening abilities are selected.",
-    "Female Raid": "Used while Female Raid is selected: where the chests are on your screen.",
+    "Female Raid": "Used while Female Raid is selected. (The chest locations are set in Settings > Configs.)",
 }
 
 
@@ -630,10 +764,11 @@ MAX_GRAPH_HOURS = 24             # the stats graph interval can be 1 .. this man
 WEBHOOK_TIMEOUT = 15             # seconds before a Discord request is given up
 # -------------------------------------------------------------------------
 
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
-except Exception:
-    pass
+if IS_WIN:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
 
 pydirectinput.PAUSE = 0.0
 pydirectinput.FAILSAFE = True
@@ -672,6 +807,19 @@ def asset_path(filename):
     if os.path.exists(local):
         return local
     return os.path.join(getattr(sys, "_MEIPASS", app_dir()), IMAGE_FOLDER, filename)
+
+
+GUIDE_FOLDER = "guides"     # the Guide window reads build_<name>.md from here
+GUIDE_NAMES = {"Shiki": "shiki", "Universal": "universal", "Blood Awakening": "blood",
+               "Female Raid": "female"}      # family -> the <name> part of the md file names
+
+
+def guide_path(filename):
+    """guides/<filename>: one next to the .exe / script wins, else the copy bundled in the .exe."""
+    local = os.path.join(app_dir(), GUIDE_FOLDER, filename)
+    if os.path.exists(local):
+        return local
+    return os.path.join(getattr(sys, "_MEIPASS", app_dir()), GUIDE_FOLDER, filename)
 
 
 def documents_dir():
@@ -722,7 +870,11 @@ def override_path(filename):
 def open_override_folder():
     """Open the asset_override folder in the file explorer."""
     try:
-        os.startfile(ensure_override_dir())
+        folder = ensure_override_dir()
+        if IS_WIN:
+            os.startfile(folder)
+        else:
+            subprocess.Popen(["open" if IS_MAC else "xdg-open", folder])
     except Exception:  # noqa: BLE001
         pass
 
@@ -771,7 +923,7 @@ DEFAULT_WEBHOOK = {
 DEFAULT_FAILSAFE = {
     "minutes": 2,       # failsafe triggers when a mission lasts longer than minutes + seconds
     "seconds": 0,
-    "click_x": None,    # where the failsafe clicks (screen pixels). None = middle of the screen;
+    "click_x": None,    # where the failsafe clicks (screen pixels). None = X centre, 80% down the Y axis;
     "click_y": None,    # a picked coordinate overrides the middle
 }
 
@@ -786,7 +938,10 @@ settings = {
     "failsafe": dict(DEFAULT_FAILSAFE),     # stuck-mission rescue: time before it triggers + click spot
     "retry_scale": None,    # template size that last found the retry button on a non-1080p screen
                             # (None = not found yet). Tried first; updated when another size matches
+    "config_section": CONFIG_SECTIONS[0],   # Edit configs: the part that was open last (kept between runs)
     "always_on_top": False, # footer switch "Always on top" (kept between runs)
+    "fix_loot": False,      # Settings > Configs > Asset override > "Fix loot tracking" (Beta): look for
+                            # the loot icons at many sizes, for UIs where the drops are resized
     "window": None,         # {"x", "y", "w", "h"} of the main window (None = never moved/resized)
 }
 
@@ -843,8 +998,12 @@ def load_settings(saved):
         cx, cy = _int(fs.get("click_x")), _int(fs.get("click_y"))
         if cx is not None and cy is not None and cx >= 0 and cy >= 0:
             settings["failsafe"]["click_x"], settings["failsafe"]["click_y"] = cx, cy
+    if saved.get("config_section") in CONFIG_SECTIONS:
+        settings["config_section"] = saved["config_section"]
     if isinstance(saved.get("always_on_top"), bool):
         settings["always_on_top"] = saved["always_on_top"]
+    if isinstance(saved.get("fix_loot"), bool):
+        settings["fix_loot"] = saved["fix_loot"]
     rs = saved.get("retry_scale")
     if isinstance(rs, (int, float)) and not isinstance(rs, bool) and 0.3 <= rs <= 3.0:
         settings["retry_scale"] = float(rs)
@@ -874,6 +1033,15 @@ def mission_timeout():
     """Seconds a mission may last before the failsafe (stuck-mission rescue) triggers."""
     fs = settings["failsafe"]
     return float(max(MIN_FAILSAFE_SECONDS, fs["minutes"] * 60 + fs["seconds"]))
+
+
+FAILSAFE_DEFAULT_Y = 0.80    # default failsafe click: middle of the X axis, this fraction down the Y axis
+
+
+def failsafe_default_point():
+    """The failsafe click when no spot is picked: centre of the X axis, 80% down the Y axis."""
+    return (_monitor["left"] + _monitor["width"] // 2,
+            _monitor["top"] + int(_monitor["height"] * FAILSAFE_DEFAULT_Y))
 
 
 def failsafe_click_point(cx, cy):
@@ -949,7 +1117,7 @@ def to_game_key(name, keypad=False):
         if n.startswith(side + " "):
             n = n[len(side) + 1:] + side
     n = n.replace(" ", "").replace("windows", "win")
-    known = getattr(pydirectinput, "KEYBOARD_MAPPING", None)
+    known = getattr(pydirectinput, "KEYBOARD_MAPPING", None) or getattr(pydirectinput, "KEYBOARD_KEYS", None)
     if known is not None and n not in known:
         return None
     return n
@@ -1023,9 +1191,10 @@ def notify_async(text):
 def loot_parts(found):
     """['1 scroll', '2 fragments (body, defence)', '1 serum (attack)'] for the kinds in `found`."""
     parts = []
-    if "scroll" in found:
+    raid = settings["family"] == "Female Raid"
+    if "scroll" in found and not raid:
         parts.append("1 scroll")
-    if "vessel" in found:
+    if "vessel" in found and raid:
         parts.append("1 vessel")
     frags = [k for k in FRAGMENT_KINDS if k in found]
     if frags:
@@ -1036,9 +1205,17 @@ def loot_parts(found):
     return parts
 
 
+LOOT_PINK = 0xF472B6      # the embed colour when any tracked loot dropped
+
+
 def mission_embed(result, found):
-    """The stats shown in Discord after every mission (text only, no picture)."""
+    """The stats shown in Discord after every mission / raid (text only, no picture).
+    Says Raid + Vessels while Female Raid is picked, Mission + Scrolls otherwise. Pink when any
+    of the tracked loot (scroll / vessel, fragments, serums) was found."""
     kind = result[0] if result else None
+    stats = counters()[0]
+    raid = settings["family"] == "Female Raid"
+    word = "Raid" if raid else "Mission"
     snap = snapshot()
     done = snap["completed"] + snap["failed"]
     rate = f"{100 * snap['completed'] // done}%" if done else "-"
@@ -1047,16 +1224,24 @@ def mission_embed(result, found):
 
     def field(name, value):
         return {"name": name, "value": str(value), "inline": True}
+    outcome = kind.capitalize() if kind else "Result not detected"
+    if parts:
+        color = LOOT_PINK
+        title = f"\U0001F495 {word} #{stats['missions']} - {outcome} - Loot!"
+        description = "**Loot found:** " + ", ".join(parts)
+    else:
+        color = {"completed": 0x34D399, "failed": 0xF87171}.get(kind, 0x7A8398)
+        title = f"{word} #{stats['missions']} - {outcome}"
+        description = "**Loot:** nothing"
     return {
-        "title": f"Mission #{stats['missions']} - "
-                 f"{kind.capitalize() if kind else 'result not detected'}",
-        "color": {"completed": 0x34D399, "failed": 0xF87171}.get(kind, 0x7A8398),
-        "description": "**Loot:** " + (", ".join(parts) if parts else "nothing"),
-        "fields": [field("Missions", stats["missions"]), field("Completed", snap["completed"]),
+        "title": title,
+        "color": color,
+        "description": description,
+        "fields": [field(ui_word("missions"), stats["missions"]), field("Completed", snap["completed"]),
                    field("Failed", snap["failed"]), field("Success rate", rate),
                    field(ui_word("scrolls"), snap["scrolls"]), field("Fragments", snap["fragments"]),
                    field("Serums", snap["serums"])],
-        "footer": {"text": f"Run time {run}"},
+        "footer": {"text": f"{word} run time {run}"},
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
@@ -1077,20 +1262,22 @@ def rescue_embed(eliminated, mission_no, mission_seconds=None):
     """Discord embed for the stuck-mission rescue: it started / it worked."""
     timeout = mission_timeout()
     limit = f"{int(timeout // 60)}m {int(timeout % 60):02d}s"
+    word = "Raid" if settings["family"] == "Female Raid" else "Mission"
+    low = word.lower()
     if eliminated:
         embed = {
-            "title": f"Mission #{mission_no} - Player eliminated",
+            "title": f"{word} #{mission_no} - Player eliminated",
             "color": 0x34D399,
-            "description": "The retry button showed up, so the stuck mission is over: "
+            "description": f"The retry button showed up, so the stuck {low} is over: "
                            "the player was **successfully eliminated**.",
         }
         if mission_seconds is not None:
-            embed["footer"] = {"text": f"Mission length {fmt_time(mission_seconds)}"}
+            embed["footer"] = {"text": f"{word} length {fmt_time(mission_seconds)}"}
     else:
         embed = {
-            "title": f"Mission #{mission_no} - Stuck mission",
+            "title": f"{word} #{mission_no} - Stuck {low}",
             "color": 0xFBBF24,
-            "description": f"This mission ran longer than {limit}, so the macro is now "
+            "description": f"This {low} ran longer than {limit}, so the macro is now "
                            "**trying to eliminate the player** (looking at the ground, then "
                            "clicking until retry shows up).",
         }
@@ -1117,8 +1304,9 @@ report = {"run": 0, "base": None, "hourly": [], "t0": 0.0}
 
 
 def snapshot():
+    _st, results, loot = counters()
     return {"completed": results["completed"], "failed": results["failed"],
-            "scrolls": loot.get("scroll", 0) + loot.get("vessel", 0),
+            "scrolls": loot.get("vessel" if settings["family"] == "Female Raid" else "scroll", 0),
             "fragments": sum(loot.get(k, 0) for k in FRAGMENT_KINDS),
             "serums": sum(loot.get(k, 0) for k in SERUM_KINDS)}
 
@@ -1130,10 +1318,11 @@ def report_rebase():
 
 def render_graph(hourly, totals, run_seconds, hours=1):
     """Draw the report picture (bars per hour + totals) and return it as PNG bytes."""
-    W, H = 960, 500
+    W, H = 960, 830
     BG, CARD, GRID = (23, 16, 13), (34, 23, 19), (56, 40, 34)       # BGR colours
     TEXT, SUB = (242, 233, 230), (152, 131, 122)
     GREEN, RED = (153, 211, 52), (113, 113, 248)
+    GOLD, PINK, CYAN = (36, 191, 251), (182, 114, 244), (238, 211, 34)      # scrolls/vessels, fragments, serums
     font = cv2.FONT_HERSHEY_SIMPLEX
     img = np.full((H, W, 3), BG, np.uint8)
 
@@ -1147,48 +1336,61 @@ def render_graph(hourly, totals, run_seconds, hours=1):
 
     text("ymir  |  stats report", 30, 48, 0.9, TEXT, 2)
     text(time.strftime("%Y-%m-%d %H:%M"), W - 30, 48, 0.55, SUB, 1, "r")
-    cv2.rectangle(img, (20, 70), (640, 480), CARD, -1)
-    cv2.rectangle(img, (660, 70), (940, 480), CARD, -1)
+    cv2.rectangle(img, (660, 70), (940, 810), CARD, -1)
 
-    # --- bars: completed / failed per hour ---
-    text("Missions per hour" if hours == 1 else f"Missions per {hours} hours", 40, 102, 0.6, SUB)
-    cv2.rectangle(img, (440, 90), (452, 102), GREEN, -1)
-    text("Completed", 458, 102, 0.45)
-    cv2.rectangle(img, (545, 90), (557, 102), RED, -1)
-    text("Failed", 563, 102, 0.45)
-
-    bars = hourly[-12:]
-    left, right, top_y, bottom_y = 70, 620, 135, 430
-    peak = max([1] + [max(h["completed"], h["failed"]) for h in bars])
-    step = max(1, -(-peak // 5))
-    top = step * -(-peak // step)
-    for v in range(0, top + 1, step):
-        y = bottom_y - (bottom_y - top_y) * v // top
-        cv2.line(img, (left, y), (right, y), GRID, 1)
-        text(str(v), left - 10, y + 5, 0.45, SUB, 1, "r")
-    if not bars:
-        text("No full hour recorded yet", (left + right) // 2, (top_y + bottom_y) // 2,
-             0.6, SUB, 1, "c")
-    else:
+    def bar_chart(y1, y2, title, series, empty_text):
+        """One panel of bars per interval. series = [(label, key, colour)], one bar each per slot."""
+        cv2.rectangle(img, (20, y1), (640, y2), CARD, -1)
+        text(title, 40, y1 + 32, 0.6, SUB)
+        x = 620                                     # legend, right aligned
+        for label, _key, color in reversed(series):
+            (tw, _), _ = cv2.getTextSize(label, font, 0.45, 1)
+            x -= tw
+            text(label, x, y1 + 32, 0.45)
+            x -= 18
+            cv2.rectangle(img, (x, y1 + 20), (x + 12, y1 + 32), color, -1)
+            x -= 16
+        bars = hourly[-12:]
+        left, right, top_y, bottom_y = 70, 620, y1 + 65, y2 - 50
+        peak = max([1] + [h.get(key, 0) for h in bars for _l, key, _c in series])
+        step = max(1, -(-peak // 5))
+        top = step * -(-peak // step)
+        for v in range(0, top + 1, step):
+            y = bottom_y - (bottom_y - top_y) * v // top
+            cv2.line(img, (left, y), (right, y), GRID, 1)
+            text(str(v), left - 10, y + 5, 0.45, SUB, 1, "r")
+        if not bars:
+            text(empty_text, (left + right) // 2, (top_y + bottom_y) // 2, 0.6, SUB, 1, "c")
+            return
+        n = len(series)
         slot = (right - left) / len(bars)
-        bar_w = int(min(36, slot * 0.32))
+        bar_w = int(min(36, slot * 0.8 / n))
+        total_w = n * bar_w + (n - 1) * 2
         for i, h in enumerate(bars):
             cx = int(left + slot * (i + 0.5))
-            for dx, key, color in ((-bar_w - 2, "completed", GREEN), (2, "failed", RED)):
-                v = h[key]
+            for j, (_label, key, color) in enumerate(series):
+                v = h.get(key, 0)
                 if v:
-                    x1 = cx + dx
-                    y1 = bottom_y - (bottom_y - top_y) * v // top
-                    cv2.rectangle(img, (x1, y1), (x1 + bar_w, bottom_y), color, -1)
-                    text(str(v), x1 + bar_w // 2, y1 - 6, 0.45, TEXT, 1, "c")
-            text(time.strftime("%H:%M", time.localtime(h["t"])), cx, bottom_y + 24,
-                 0.45, SUB, 1, "c")
+                    x1 = cx - total_w // 2 + j * (bar_w + 2)
+                    y1b = bottom_y - (bottom_y - top_y) * v // top
+                    cv2.rectangle(img, (x1, y1b), (x1 + bar_w, bottom_y), color, -1)
+                    text(str(v), x1 + bar_w // 2, y1b - 6, 0.45, TEXT, 1, "c")
+            text(time.strftime("%H:%M", time.localtime(h["t"])), cx, bottom_y + 24, 0.45, SUB, 1, "c")
+
+    per = "per hour" if hours == 1 else f"per {hours} hours"
+    bar_chart(70, 435, f"{ui_word('missions')} {per}",
+              [("Completed", "completed", GREEN), ("Failed", "failed", RED)],
+              "No full hour recorded yet")
+    bar_chart(445, 810, f"Loot {per}",
+              [(ui_word("scrolls"), "scrolls", GOLD), ("Fragments", "fragments", PINK),
+               ("Serums", "serums", CYAN)],
+              "No full hour recorded yet")
 
     # --- totals ---
     text("Totals (since reset)", 680, 102, 0.6, SUB)
     done = totals["completed"] + totals["failed"]
     rate = f"{100 * totals['completed'] // done}%" if done else "-"
-    rows = (("Missions", totals["missions"], TEXT), ("Completed", totals["completed"], GREEN),
+    rows = ((ui_word("missions"), totals["missions"], TEXT), ("Completed", totals["completed"], GREEN),
             ("Failed", totals["failed"], RED), ("Success rate", rate, TEXT),
             (ui_word("scrolls"), totals["scrolls"], TEXT), ("Fragments", totals["fragments"], TEXT),
             ("Serums", totals["serums"], TEXT),
@@ -1217,7 +1419,7 @@ def send_stats_graph(label, partial=False):
     entries = list(report["hourly"])
     if partial:
         entries.append(current_entry())
-    totals = dict(snapshot(), missions=stats["missions"])   # all-time numbers (since reset)
+    totals = dict(snapshot(), missions=counters()[0]["missions"])   # all-time numbers (since reset)
     run = time.time() - report["t0"] if report["t0"] and running() else 0
     png = render_graph(entries, totals, run, hours)
     return post_webhook(label, png=png, ping=False, title="Stats report")
@@ -1261,7 +1463,20 @@ state = {"paused": False, "quit": False, "manual_start": False,
 stats = {"missions": 0, "retries": 0}
 loot = {kind: 0 for kind in LOOT_FILES}
 results = {"completed": 0, "failed": 0}
+# Female Raid keeps its own mission / retry / result counters ("missions" here = raids), saved
+# separately in the json. The LOOT counter is shared: raids and missions add to the same one.
+raid_stats = {"missions": 0, "retries": 0}
+raid_loot = loot
+raid_results = {"completed": 0, "failed": 0}
 worker = None
+
+
+def counters():
+    """(stats, results, loot) of the config that is picked now: the raid's own counts while Female
+    Raid is selected, the mission ones for every other config. The loot is the same for both."""
+    if settings["family"] == "Female Raid":
+        return raid_stats, raid_results, raid_loot
+    return stats, results, loot
 
 _sct = None
 _sct_lock = threading.Lock()   # guards _sct re-creation when the monitor turns off/on
@@ -1326,6 +1541,8 @@ def save_stats():
     data = {"missions": stats["missions"], "retries": stats["retries"],
             "completed": results["completed"], "failed": results["failed"],
             "loot": dict(loot),
+            "raid": {"raids": raid_stats["missions"], "retries": raid_stats["retries"],
+                     "completed": raid_results["completed"], "failed": raid_results["failed"]},
             "settings": {k: v for k, v in settings.items() if k != "timings"}}
     try:
         with _save_lock:   # the macro thread and the Settings window both save
@@ -1388,23 +1605,39 @@ def load_stats():
             loot[kind] = int(saved_loot.get(kind, 0))
     except (TypeError, ValueError):
         pass
+    raid = data.get("raid")
+    if isinstance(raid, dict):
+        try:
+            raid_stats["missions"] = int(raid.get("raids", 0))
+            raid_stats["retries"] = int(raid.get("retries", 0))
+            raid_results["completed"] = int(raid.get("completed", 0))
+            raid_results["failed"] = int(raid.get("failed", 0))
+            saved_raid_loot = raid.get("loot", {})    # older json: the raid had its own loot - merge it in
+            if isinstance(saved_raid_loot, dict):
+                for kind in loot:
+                    loot[kind] += int(saved_raid_loot.get(kind, 0))
+        except (TypeError, ValueError):
+            pass
 
 
 def push_stats(save=True):
-    ev.put(("stats", stats["missions"], stats["retries"], dict(loot), dict(results)))
+    st, res, lt = counters()       # the window shows the counters of the picked config
+    ev.put(("stats", st["missions"], st["retries"], dict(lt), dict(res)))
     if save:
         save_stats()
 
 
 def reset_stats():
-    """Erase everything (window + saved file) back to 0."""
-    stats.update(missions=0, retries=0)
-    results.update(completed=0, failed=0)
-    for kind in loot:
-        loot[kind] = 0
+    """Erase the counters of the picked config (missions, or raids for Female Raid) back to 0.
+    The other one's counts (and every setting) stay; the loot is shared, so it is cleared for both."""
+    st, res, lt = counters()
+    st.update(missions=0, retries=0)
+    res.update(completed=0, failed=0)
+    for kind in lt:
+        lt[kind] = 0
     report_rebase()
     push_stats()
-    log("Stats reset to 0")
+    log("Raid stats reset to 0" if settings["family"] == "Female Raid" else "Mission stats reset to 0")
 
 
 def set_status(key):
@@ -1593,6 +1826,45 @@ def best_match(screen_bgr, template, scales=None):
     return best
 
 
+def _any_size_match(screen_bgr, small, template, scales, top=3):
+    """The work of best_match_any_size. `small` = the screen at half resolution. Touches no shared
+    state, so the asset test window can use it while the macro runs.
+    Returns ((center_x, center_y, score, w, h), size) or (None, 1.0)."""
+    coarse = []
+    for scale in scales:
+        t = cv2.resize(template, None, fx=scale * 0.5, fy=scale * 0.5, interpolation=cv2.INTER_AREA)
+        th, tw = t.shape[:2]
+        if th < 4 or tw < 4 or th > small.shape[0] or tw > small.shape[1]:
+            continue
+        coarse.append((cv2.minMaxLoc(cv2.matchTemplate(small, t, cv2.TM_CCOEFF_NORMED))[1], scale))
+    coarse.sort(reverse=True)
+    best, best_scale = None, 1.0
+    for _score, scale in coarse[:top]:
+        t = template if scale == 1.0 else cv2.resize(
+            template, None, fx=scale, fy=scale,
+            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+        th, tw = t.shape[:2]
+        if th > screen_bgr.shape[0] or tw > screen_bgr.shape[1]:
+            continue
+        _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(screen_bgr, t, cv2.TM_CCOEFF_NORMED))
+        if best is None or score > best[2]:
+            best = (loc[0] + tw // 2, loc[1] + th // 2, score, tw, th)
+            best_scale = scale
+    return best, best_scale
+
+
+def best_match_any_size(screen_bgr, template, scales, top=3):
+    """Like best_match, but for a picture that can be shown at ANY size (resized loot drops).
+    Every size in `scales` is tried on a half-resolution copy of the screen (cheap), then the
+    `top` best sizes are checked again at full resolution.
+    Returns ((center_x, center_y, score, w, h), size) or (None, 1.0)."""
+    global _small_cache
+    if _small_cache[0] is not screen_bgr:
+        _small_cache = (screen_bgr, cv2.resize(screen_bgr, None, fx=0.5, fy=0.5,
+                                               interpolation=cv2.INTER_AREA))
+    return _any_size_match(screen_bgr, _small_cache[1], template, scales, top)
+
+
 def relax(threshold):
     """Match thresholds are a bit lower on screens that are not 1080p (the scaled picture is blurrier)."""
     if abs(_scale - 1.0) > 0.01:
@@ -1645,6 +1917,14 @@ def _reinit_mss():
             return False
 
 
+def _to_points(img):
+    """macOS Retina: mss returns the screenshot in real pixels (2x) while the monitor size and the
+    mouse use points. Bring it to the monitor size so every position / scale below stays right."""
+    if IS_MAC and _monitor and img.shape[1] != _monitor["width"]:
+        img = cv2.resize(img, (_monitor["width"], _monitor["height"]), interpolation=cv2.INTER_AREA)
+    return img
+
+
 def grab_screen():
     """The screen as a BGR image, always scaled to 1080p size so the template images (which are
     1080p) match on any resolution. Positions in this image are 1080p positions: multiply by
@@ -1658,7 +1938,7 @@ def grab_screen():
     while True:
         try:
             shot = np.array(_sct.grab(_monitor))
-            img = cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR)
+            img = _to_points(cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR))
             # An all-black frame means the monitor is off (or going to sleep).
             if img.max() == 0:
                 raise OSError("All-black frame - monitor appears to be off")
@@ -1825,7 +2105,10 @@ def scan_for_retry():
 
 def _mouse_move_down(pixels):
     """Relative mouse movement (what a locked mouse in Roblox needs to turn the camera)."""
-    ctypes.windll.user32.mouse_event(0x0001, 0, int(pixels), 0, 0)   # MOUSEEVENTF_MOVE
+    if IS_WIN:
+        ctypes.windll.user32.mouse_event(0x0001, 0, int(pixels), 0, 0)   # MOUSEEVENTF_MOVE
+    else:
+        pydirectinput.moveRel(0, int(pixels), _pause=False)
 
 
 def look_down(check, seconds=None, pixels=None):
@@ -1860,6 +2143,43 @@ def look_down(check, seconds=None, pixels=None):
         time.sleep(0.01)
 
 
+def look_up(check, total=None, pixels=None):
+    """The look up at the start of a mission: press ctrl, move the mouse up `pixels` in total, press
+    ctrl again - the whole thing takes `total` seconds (default LOOK_UP_TIME).
+    `check` is called all the time (stop / pause handling, may raise SystemExit)."""
+    total = LOOK_UP_TIME if total is None else total
+    pixels = LOOK_UP_PIXELS if pixels is None else pixels
+    press, lock, unlock = 0.06, 0.08, 0.10         # ctrl held / cursor locks / cursor unlocks
+    move = max(0.05, total - 2 * press - lock - unlock)
+
+    def pause(seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            check()
+            time.sleep(0.005)
+
+    def press_ctrl():
+        pydirectinput.keyDown(LOOK_DOWN_KEY)
+        try:
+            pause(press)
+        finally:
+            pydirectinput.keyUp(LOOK_DOWN_KEY)
+
+    press_ctrl()
+    pause(lock)
+    steps = max(1, int(move / LOOK_DOWN_STEP))
+    done = 0
+    for i in range(1, steps + 1):                  # spread the pixels evenly, no rounding loss
+        check()
+        target = round(pixels * i / steps)
+        if target > done:
+            _mouse_move_down(-(target - done))     # negative = up
+            done = target
+        time.sleep(move / steps)
+    press_ctrl()
+    pause(unlock)
+
+
 def click_middle(cx, cy):
     pydirectinput.moveTo(cx, cy)
     time.sleep(0.05)
@@ -1868,9 +2188,9 @@ def click_middle(cx, cy):
     pydirectinput.click()
 
 
-def rescue_clicks(debug=False):
+def rescue_clicks(debug=False, reason=None):
     """Stuck mission (longer than the failsafe time): spam ability 2, wait, look at the ground
-    (ctrl, mouse down for 2s, ctrl), then click (middle of the screen, or the coordinate picked in
+    (ctrl, mouse down for 2s, ctrl), then click (X centre / 80% Y, or the coordinate picked in
     Settings) every RESCUE_CLICK_DELAY seconds until the retry button can be seen. The retry button being found raises RetryFound, so the normal
     end-of-mission handling takes over."""
     state["rescuing"] = True
@@ -1882,16 +2202,17 @@ def rescue_clicks(debug=False):
         except Exception:  # noqa: BLE001
             pass
     if not debug:
-        notify_rescue_async(False, stats["missions"])  # Discord: stuck, trying to eliminate
-    cx = _monitor["left"] + _monitor["width"] // 2
-    cy = _monitor["top"] + _monitor["height"] // 2
-    cx, cy = failsafe_click_point(cx, cy)
-    where = "the picked spot" if (cx, cy) != (
-        _monitor["left"] + _monitor["width"] // 2,
-        _monitor["top"] + _monitor["height"] // 2) else "the middle of the screen"
-    log(f"Mission is taking longer than {mission_timeout():g}s - ejecting, looking at the ground, "
-        f"then clicking {where} ({cx}, {cy}) until retry shows up")
-    show("Stuck mission", f"Ejecting, looking at the ground, then clicking {where}")
+        notify_rescue_async(False, counters()[0]["missions"])  # Discord: stuck, trying to eliminate
+    cx, cy = failsafe_click_point(*failsafe_default_point())
+    where = "the picked spot" if (cx, cy) != failsafe_default_point() else "bottom-centre (50% X, 80% Y)"
+    if reason:      # raid failsafe
+        log(f"Raid failsafe ({reason}) - ejecting, looking at the ground, "
+            f"then clicking {where} ({cx}, {cy}) until retry shows up")
+        show("Stuck raid", f"Ejecting, looking at the ground, then clicking {where}")
+    else:
+        log(f"Mission is taking longer than {mission_timeout():g}s - ejecting, looking at the ground, "
+            f"then clicking {where} ({cx}, {cy}) until retry shows up")
+        show("Stuck mission", f"Ejecting, looking at the ground, then clicking {where}")
 
     def click_phase():
         """Click every RESCUE_CLICK_DELAY seconds until retry shows up."""
@@ -1942,7 +2263,7 @@ def tick(scan_retry=True):
             state["debug_rescue"] = False
             rescue_clicks(debug=True)
         elif (not state["rescuing"] and t0 is not None
-                and settings["family"] != "Female Raid"      # no failsafe for the raid macro
+                and settings["family"] != "Female Raid"      # the raid has its own failsafe (raid_failsafe_*)
                 and time.time() - t0 > mission_timeout()):
             rescue_clicks()
         interval = FAST_SCAN_INTERVAL if tv(settings["family"], "fast_mode") else SCAN_INTERVAL
@@ -1993,7 +2314,17 @@ def click_at(x, y, tw, th):
     time.sleep(random.uniform(0.08, 0.2))
     pydirectinput.moveRel(1, 0)
     time.sleep(0.05)
-    pydirectinput.click()
+    # spam the button for a moment instead of one click (stop still works)
+    end = time.time() + tv("Movement", "retry_click_time")
+    interval = tv("Movement", "retry_click_interval")
+    while True:
+        if state["quit"]:
+            raise SystemExit
+        pydirectinput.click()
+        remaining = end - time.time()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
 
 
 def save_click_debug(cx, cy, tw, th):
@@ -2015,6 +2346,9 @@ def gold_mask(bgr):
     return cv2.inRange(hsv, (12, 70, 150), (40, 255, 255))
 
 
+_loot_fix_log = {"size": None}
+
+
 def scan_end_screen(quality="normal", want_loot=True, want_result=True, scan_time=None, frame=None):
     """
     Look at the end screen for a moment. Only the loot icons of the same graphics quality as
@@ -2028,7 +2362,10 @@ def scan_end_screen(quality="normal", want_loot=True, want_result=True, scan_tim
     looking at the live screen for scan_time seconds.
     """
     loot_found = {}
+    loot_sizes = {}
     result_best = {}
+    fix = bool(settings.get("fix_loot"))      # "Fix loot tracking" (Beta): loot icons at any size
+    loot_thr = relax(LOOT_THRESHOLD) - (LOOT_FIX_RELAX if fix else 0.0)
     wanted = active_loot_kinds()
     loot_tpls = ({k: t for k, t in _loot_templates.get(quality, {}).items() if k in wanted}
                  if want_loot else {})
@@ -2036,10 +2373,14 @@ def scan_end_screen(quality="normal", want_loot=True, want_result=True, scan_tim
     while True:
         screen = frame if frame is not None else grab_screen()
         for kind, tpl in loot_tpls.items():
-            best = best_match(screen, tpl)
-            if best and best[2] >= relax(LOOT_THRESHOLD):
+            if fix:
+                best, size = best_match_any_size(screen, tpl, LOOT_FIX_SCALES)
+            else:
+                best, size = best_match(screen, tpl), 1.0
+            if best and best[2] >= loot_thr:
                 if kind not in loot_found or best[2] > loot_found[kind][2]:
                     loot_found[kind] = best
+                    loot_sizes[kind] = size
         if _result_templates and want_result:
             mask = gold_mask(screen)
             for kind, tpl in _result_templates.items():
@@ -2053,6 +2394,12 @@ def scan_end_screen(quality="normal", want_loot=True, want_result=True, scan_tim
         if frame is not None or time.time() >= end:
             break
         wait(LOOT_SCAN_STEP, scan=False)
+
+    if fix and loot_found:
+        size = loot_sizes[max(loot_found, key=lambda k: loot_found[k][2])]
+        if _loot_fix_log["size"] != size:         # log the size only when it changes
+            _loot_fix_log["size"] = size
+            log(f"Fix loot tracking: loot icons matched at size x{size:.2f}")
 
     result = None
     for kind, m in result_best.items():
@@ -2080,15 +2427,16 @@ def record_result(result):
         log("Result: not detected")
     else:
         kind = result[0]
-        results[kind] += 1
+        counters()[1][kind] += 1
         log(f"Result: {kind.capitalize()}")
     push_stats()
 
 
 def record_loot(found):
     """Add one to each kind that was seen, log it, update the window."""
+    lt = counters()[2]
     for kind in found:
-        loot[kind] += 1
+        lt[kind] += 1
     if not found:
         log("Loot: nothing found")
     else:
@@ -2329,7 +2677,29 @@ class RaidFinished(Exception):
 
 
 _raid = {"skips": 0, "skip_visible": False, "last_look": 0.0, "heatwave": False,
-         "next_a1": None, "start_seen": False, "step": -1, "title": "Raid", "detail": ""}
+         "next_a1": None, "start_seen": False, "step": -1, "title": "Raid", "detail": "",
+         "seq_done_t": None}     # when the shifting + waiting sequence ended (raid failsafe timer)
+
+
+def raid_trigger_failsafe(reason):
+    """Raid failsafe: the same rescue as the mission failsafe (ability 2, look at the ground, click
+    the spot picked in Settings > Failsafe - or the middle - until retry shows up). Only the trigger
+    differs. Never returns: it ends with RetryFound / stop."""
+    rescue_clicks(reason=reason)
+
+
+def raid_failsafe_time_check():
+    """5 min since the raid began, or 3 min since the shifting + waiting sequence ended."""
+    t0 = state["mission_t0"]
+    if t0 is None or state["rescuing"]:
+        return
+    now = time.time()
+    if now - t0 > RAID_FAILSAFE_MAX_TIME:
+        raid_trigger_failsafe(f"raid longer than {RAID_FAILSAFE_MAX_TIME / 60:g} min")
+    seq = _raid["seq_done_t"]
+    if seq is not None and now - seq > RAID_FAILSAFE_AFTER_SEQUENCE:
+        raid_trigger_failsafe(f"{RAID_FAILSAFE_AFTER_SEQUENCE / 60:g} min after the "
+                              "shifting + waiting sequence")
 
 
 def raid_phase(step, title, detail_text=""):
@@ -2446,6 +2816,10 @@ def raid_watch(force=False):
             and raid_find("heatwave", screen)):
         log("Heatwave seen")
         raid_ability1_burst()
+    elif (_raid["seq_done_t"] is not None and not state["rescuing"]
+            and "start" in _raid_templates and raid_find("start", screen)):
+        log("raid_start.png seen again after the shifting + waiting sequence")
+        raid_trigger_failsafe("raid_start.png seen")
 
 
 def raid_ability1_burst():
@@ -2470,6 +2844,7 @@ def raid_wait(seconds):
     while True:
         tick()
         raid_watch()
+        raid_failsafe_time_check()
         remaining = end - time.time()
         if remaining <= 0:
             return
@@ -2508,6 +2883,8 @@ def raid_sequence():
             break
         raid_phase(1, "Shifting", f"Waiting... {remaining:.0f}s")
         raid_wait(min(0.5, remaining))
+    _raid["seq_done_t"] = time.time()     # shifting + waiting is done: the raid failsafe timer starts
+    log(f"Shifting + waiting done - raid failsafe in {RAID_FAILSAFE_AFTER_SEQUENCE / 60:g} min")
     raid_phase(1, "Killing Female titan", "Ability 1 spam")
     log(f"Ability 1 spam for {t('a1_time'):g}s")
     raid_spam(KEY_GRAB, t("a1_time"), t("a1_interval"), "ability 1")
@@ -2529,7 +2906,7 @@ def raid_routine():
     finish button = chests + finish, retry button = the end (tick() raises RetryFound, handled as
     usual)."""
     _raid.update(skips=0, skip_visible=False, last_look=0.0, heatwave=False, next_a1=None,
-                 start_seen=False, step=-1, title="Raid started",
+                 start_seen=False, step=-1, seq_done_t=None, title="Raid started",
                  detail="Waiting for raid_start.png")
     log("Female Raid: raid started")
     show(_raid["title"], _raid["detail"])
@@ -2552,7 +2929,7 @@ def warn_raid_config():
         return
     if tv("Female Raid", "chest1") is None:
         log("WARNING: Female Raid - Chest 1 coordinate is not set! "
-            "Set it in Settings > Configs > Edit configs > Female Raid.")
+            "Set it in Settings > Configs > Chest locations.")
     if tv("Female Raid", "open_chest2") and tv("Female Raid", "chest2") is None:
         log("WARNING: Female Raid - 'Open chest 2' is on but the Chest 2 coordinate is not set.")
 
@@ -2561,7 +2938,7 @@ def run_mission():
     state["manual_start"] = False   # a mission is running now: forget any leftover F8 press
     state["mission_t0"] = time.time()   # for the stuck-mission rescue (failsafe time)
     state["rescued"] = False
-    stats["missions"] += 1
+    counters()[0]["missions"] += 1
     push_stats()
     ev.put(("mission_started",))
     set_status("running")
@@ -2572,6 +2949,12 @@ def run_mission():
 
     if fam == "Female Raid":
         raid_routine()          # never returns: ends with RetryFound / stop
+
+    if tv("Movement", "look_up"):
+        show("Looking up", "ctrl, mouse up, ctrl")
+        log(f"Looking up ({tv('Movement', 'look_up_time'):g}s: ctrl, mouse up {tv('Movement', 'look_up_pixels')}px, ctrl)")
+        look_up(lambda: tick(scan_retry=False), tv("Movement", "look_up_time"),
+                tv("Movement", "look_up_pixels"))
 
     set_step(0)
     if tv(fam, "skip_ability2"):
@@ -2592,13 +2975,30 @@ def run_mission():
     spam_recorded_dash(KEY_DASH, dash_time)
 
     set_step(2)
-    show("Strafe", f"Double-tap {KEY_STRAFE.upper()}")
-    double_tap(KEY_STRAFE)
-    wait(tv(fam, "after_strafe"), scan=False)
+    if not blood:       # Blood Awakening goes from the dash straight into its strafing (no delay)
+        show("Strafe", f"Double-tap {KEY_STRAFE.upper()}")
+        double_tap(KEY_STRAFE)
+        wait(tv(fam, "after_strafe"), scan=False)
 
     if blood:
-        # Blood Awakening: no ability 3 / buying time / ability 4 - straight to the ability 5 shift
-        log("Blood Awakening: skipping to ability 5")
+        # Blood Awakening: no ability 3 / buying time / ability 4 - strafe left, then the ability 5 shift
+        left_time = tv("Blood Awakening", "strafe_left_time")
+        if left_time > 0:
+            show("Strafe left", f"Strafing {KEY_STRAFE.upper()} for {left_time:g}s")
+            log(f"Blood Awakening: strafing left ({KEY_STRAFE.upper()}) for {left_time:g}s")
+            end = time.time() + left_time
+            next_strafe = time.time()
+            while True:                              # same strafing as Shiki's buying time
+                now = time.time()
+                remaining = end - now
+                if remaining <= 0:
+                    break
+                detail(f"Strafing left... {remaining:.0f}s left")
+                if now >= next_strafe:
+                    double_tap(KEY_STRAFE)
+                    next_strafe = time.time() + random.uniform(*tv("Blood Awakening", "strafe_gap"))
+                wait(0.05, scan=False)
+        log("Blood Awakening: going to the ability 5 shift")
     else:
         set_step(3)
         show("Ability 3")
@@ -2717,6 +3117,8 @@ def macro_main():
                             tag = "" if quality == "normal" else " (low quality)"
                             if kind in active_loot_kinds():
                                 log(f"Loot{tag}: {filename} not found - skipping {kind}")
+        if LOOT_ENABLED and settings.get("fix_loot"):
+            log("Fix loot tracking (Beta) is ON: loot icons are looked for at any size")
         log("Started. Click into Roblox; the routine starts when the mission begins.")
         warn_raid_config()
 
@@ -2756,7 +3158,7 @@ def macro_main():
                     log(f"Retry found ({r.quality} quality, score {score:.2f})")
                     if was_rescued:
                         log("Stuck mission is over - player eliminated")
-                        notify_rescue_async(True, stats["missions"],
+                        notify_rescue_async(True, counters()[0]["missions"],
                                             time.time() - mission_t0 if mission_t0 else None)
                     low = r.quality == "low"
                     q = r.quality
@@ -2783,7 +3185,7 @@ def macro_main():
                     save_click_debug(cx, cy, tw, th)
                     click_at(abs_x, abs_y, int(tw * _scale), int(th * _scale))
                     clicked_at = time.time()
-                    stats["retries"] += 1
+                    counters()[0]["retries"] += 1
                     push_stats()
                     if fast:
                         if _result_templates or (loot_on and not low):
@@ -2862,6 +3264,34 @@ def tinted_icon(color_hex, px, mask_b64=None):
     try:
         raw = base64.b64decode(mask_b64 or GITHUB_MASK_B64)
         mask = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE)
+        mask = cv2.resize(mask, (px, px), interpolation=cv2.INTER_AREA)
+        r, g, b = (int(color_hex[i:i + 2], 16) for i in (1, 3, 5))
+        img = np.zeros((px, px, 4), np.uint8)
+        img[..., 0], img[..., 1], img[..., 2], img[..., 3] = b, g, r, mask
+        ok, buf = cv2.imencode(".png", img)
+        return tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
+    except Exception:
+        return None
+
+
+def book_icon(color_hex, px):
+    """An open book in one colour, px x px, as a tk.PhotoImage (None if it can't be made). Drawn
+    here because the book emoji doesn't render in tkinter labels."""
+    try:
+        s = 8                                   # draw big, shrink = smooth edges
+        n = px * s
+        mask = np.zeros((n, n), np.uint8)
+        u = n / 16.0
+        def pt(x, y):
+            return [int(x * u), int(y * u)]
+        # two pages (slightly curved tops meeting at the spine) ...
+        left = np.array([pt(1, 3.2), pt(7.5, 4.4), pt(7.5, 13.6), pt(1, 12.4)], np.int32)
+        right = np.array([pt(15, 3.2), pt(8.5, 4.4), pt(8.5, 13.6), pt(15, 12.4)], np.int32)
+        cv2.fillPoly(mask, [left, right], 255)
+        # ... and a few text lines cut out of the pages
+        for y in (6.6, 8.6, 10.6):
+            cv2.line(mask, tuple(pt(2.6, y)), tuple(pt(6.2, y + 0.5)), 0, max(1, int(0.7 * u)))
+            cv2.line(mask, tuple(pt(9.8, y + 0.5)), tuple(pt(13.4, y)), 0, max(1, int(0.7 * u)))
         mask = cv2.resize(mask, (px, px), interpolation=cv2.INTER_AREA)
         r, g, b = (int(color_hex[i:i + 2], 16) for i in (1, 3, 5))
         img = np.zeros((px, px, 4), np.uint8)
@@ -3095,7 +3525,9 @@ class Stepper(tk.Canvas):
 
 
 def style_title_bar(root, bg_hex):
-    """Dark title bar on Windows 10/11 (silently skipped if unsupported)."""
+    """Dark title bar on Windows 10/11 (silently skipped if unsupported / on macOS)."""
+    if not IS_WIN:
+        return
     try:
         root.update()
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
@@ -3137,7 +3569,7 @@ def fetch_latest_release():
     prefix = f"https://github.com/{UPDATE_REPO}/releases/download/"
     for a in data.get("assets", []):
         url = a.get("browser_download_url", "")
-        if a.get("name", "").lower().endswith(".exe") and url.startswith(prefix):
+        if IS_WIN and a.get("name", "").lower().endswith(".exe") and url.startswith(prefix):
             info.update(url=url, size=a.get("size"), digest=a.get("digest"))
             break
     return info
@@ -3589,7 +4021,7 @@ class App:
             reset_stats()
         else:
             self.reset_armed = True
-            self.reset_btn.configure(text="Click again to erase all stats", fg="#f87171")
+            self.reset_btn.configure(text="Click again to erase these stats", fg="#f87171")
             self.reset_job = self.root.after(3000, self.disarm_reset)
 
     def disarm_reset(self):
@@ -4155,7 +4587,9 @@ class SettingsWindow(tk.Toplevel):
             self.iconbitmap(asset_path(ICON_FILE))
         except (tk.TclError, OSError):
             pass
-        self.resizable(False, False)
+        self.resizable(True, True)
+        self.minsize(420, 380)
+        self.wrap_w = 353                    # wraplength of the notes / hints (follows the width)
         self.transient(app.root)             # owned by the main window = always drawn above it
         self.attributes("-topmost", True)    # settings always stays above everything
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -4163,7 +4597,7 @@ class SettingsWindow(tk.Toplevel):
         self.build_ui("keys")
         self.update_idletasks()
         x, y = app.root.winfo_x() + 40, app.root.winfo_y() + 40
-        self.geometry(f"440x{self.winfo_reqheight()}+{x}+{y}")
+        self.geometry(f"460x{self.winfo_reqheight()}+{x}+{y}")
         style_title_bar(self, App.BG)
         self.deiconify()
         self.lift()
@@ -4174,28 +4608,45 @@ class SettingsWindow(tk.Toplevel):
         """(Re)build every widget - on open, and again when the theme changes."""
         self.cancel_capture()
         for child in self.winfo_children():
-            if isinstance(child, (AssetOverrideWindow, ConfigEditorWindow)):
+            if isinstance(child, (AssetOverrideWindow, ConfigEditorWindow, GuideWindow)):
                 continue
             child.destroy()
         self.key_buttons, self.pages, self.tab_widgets = {}, {}, {}
         self.configure(bg=App.BG)
         self.build_tab_bar()
+        # footer first, so it always stays visible when the window is made small
+        foot = tk.Frame(self, bg=App.BG)
+        foot.pack(side="bottom", fill="x", padx=22, pady=(4, 14))
+        # the pages sit in a scrollable area: the window can be resized, a scrollbar shows when
+        # the content no longer fits
         body = tk.Frame(self, bg=App.BG)
-        body.pack(fill="both", expand=True, padx=18)
+        body.pack(side="top", fill="both", expand=True, padx=(18, 8))
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(body, bg=App.BG, highlightthickness=0, bd=0)
+        self.vscroll = ttk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vscroll.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.vscroll.grid(row=0, column=1, sticky="ns")
+        inner = tk.Frame(self.canvas, bg=App.BG)
+        self.inner_id = self.canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.columnconfigure(0, weight=1)
+        inner.rowconfigure(0, weight=1)
+        inner.bind("<Configure>", lambda _e: self.on_size())
+        self.canvas.bind("<Configure>", lambda e: self.on_size(e.width))
+        self.bind("<MouseWheel>", self.on_wheel)
         for key, _text in self.TABS:    # all pages sit on top of each other, one is raised
-            page = tk.Frame(body, bg=App.BG)
+            page = tk.Frame(inner, bg=App.BG)
             page.grid(row=0, column=0, sticky="nsew")
             self.pages[key] = page
         self.build_keys(self.pages["keys"])
         self.build_discord(self.pages["discord"])
         self.build_family(self.pages["family"])
         self.build_themes(self.pages["themes"])
+        self.update_idletasks()
+        self.canvas.configure(height=inner.winfo_reqheight())    # opens at the size the content needs
 
         # footer: the status line on the left, Changelog + GitHub on the right
-        foot = tk.Frame(self, bg=App.BG)
-        foot.pack(fill="x", padx=22, pady=(4, 14))
         self.status = tk.Label(foot, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
                                anchor="w", wraplength=210, justify="left")
         self.status.pack(side="left", fill="x", expand=True)
@@ -4236,6 +4687,35 @@ class SettingsWindow(tk.Toplevel):
         gh.bind("<Button-1>", lambda _e: webbrowser.open(GITHUB_URL))
         self.show_tab(tab)
 
+    def on_size(self, width=None):
+        """Keep the pages as wide as the window, wrap the notes to it, show the scrollbar only if needed."""
+        try:
+            inner = self.canvas.nametowidget(self.canvas.itemcget(self.inner_id, "window"))
+            if width is not None:
+                self.canvas.itemconfigure(self.inner_id, width=width)
+                wrap = max(200, width - 34)
+                if wrap != self.wrap_w:
+                    self.wrap_w = wrap
+                    self.rewrap(inner)
+            self.canvas.configure(scrollregion=(0, 0, 1, inner.winfo_reqheight()))
+            if inner.winfo_reqheight() > self.canvas.winfo_height() > 1:
+                self.vscroll.grid()
+            else:
+                self.vscroll.grid_remove()
+                self.canvas.yview_moveto(0)
+        except tk.TclError:
+            pass
+
+    def rewrap(self, widget):
+        for w in widget.winfo_children():
+            if isinstance(w, tk.Label) and int(w.cget("wraplength") or 0) > 0:
+                w.configure(wraplength=self.wrap_w)
+            self.rewrap(w)
+
+    def on_wheel(self, e):
+        if self.vscroll.winfo_ismapped():
+            self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
     def retheme(self, tab):
         """The theme changed: rebuild this window in the new look (same place, same size)."""
         self.commit()
@@ -4261,7 +4741,8 @@ class SettingsWindow(tk.Toplevel):
                  anchor="w").pack(fill="x")
         if note:
             tk.Label(inner, text=note, font=(App.FONT, 9), fg=App.SUB, bg=App.CARD,
-                     anchor="w", justify="left", wraplength=370).pack(fill="x", pady=(2, 0))
+                     anchor="w", justify="left",
+                     wraplength=self.wrap_w).pack(fill="x", pady=(2, 0))
         tk.Frame(inner, height=8, bg=App.CARD).pack()
         return inner
 
@@ -4287,7 +4768,7 @@ class SettingsWindow(tk.Toplevel):
 
     def hint(self, parent, text="", color=None):
         lbl = tk.Label(parent, text=text, font=(App.FONT, 8), fg=color or App.SUB,
-                       bg=App.CARD, anchor="w", justify="left", wraplength=370)
+                       bg=App.CARD, anchor="w", justify="left", wraplength=self.wrap_w)
         lbl.pack(fill="x", pady=(4, 0))
         return lbl
 
@@ -4441,7 +4922,7 @@ class SettingsWindow(tk.Toplevel):
         self.flat_button(row, "Send test message", self.test_webhook).pack(side="right")
 
         c = self.card(page, "MESSAGES")
-        self.check(c, "Post my stats (embed) after every mission", self.v_mission,
+        self.check(c, "Post my stats (embed) after every mission / raid", self.v_mission,
                    self.on_toggle)
         self.check(c, "Message me when the macro hits an error", self.v_error, self.on_toggle)
         self.check(c, "Mention me in error messages", self.v_mention, self.on_toggle)
@@ -4522,9 +5003,15 @@ class SettingsWindow(tk.Toplevel):
         items = [(f, FAMILY_LABELS[f], FAMILY_BADGES[f], FAMILY_TAGS.get(f)) for f in FAMILIES]
         self.family_dd = ModernDropdown(c, items, settings["family"], self.on_family_pick)
         self.family_dd.pack(fill="x")
-        tk.Label(c, text="Must edit raid config in settings", font=(App.FONT, 8),
-                 fg="#fb923c", bg=App.CARD, anchor="w").pack(fill="x", pady=(8, 0))
-        self.flat_button(c, "Edit configs", self.open_config_window).pack(anchor="w", pady=(10, 0))
+        btn_row = tk.Frame(c, bg=App.CARD)
+        btn_row.pack(anchor="w", pady=(10, 0))
+        self.flat_button(btn_row, "Edit configs", self.open_config_window).pack(side="left")
+        self.book_img = book_icon(App.ACCENT_TEXT, max(14, round(15 * max(1.0, self.winfo_fpixels("1i") / 96))))
+        guide_btn = self.flat_button(btn_row, " Guide" if self.book_img else "Guide",
+                                     self.open_guide_window)
+        if self.book_img is not None:
+            guide_btn.configure(image=self.book_img, compound="left")
+        guide_btn.pack(side="left", padx=(8, 0))
         self.hint(c, "Every timing of the macro: movement and the three ability configs.")
 
         # section 2: movement while shifted (step 9)
@@ -4538,13 +5025,64 @@ class SettingsWindow(tk.Toplevel):
                                               self.on_move_shifted_pick)
         self.move_shifted_dd.pack(fill="x")
 
-        # section 3: failsafe (stuck-mission rescue)
+        # section 3: failsafe (stuck-mission rescue) - or, while Female Raid is picked, the chest
+        # spots. One slot that is rebuilt when the config changes (the variables live on).
         fs = settings["failsafe"]
         self.v_fs_min = tk.StringVar(value=str(fs["minutes"]))
         self.v_fs_sec = tk.StringVar(value=str(fs["seconds"]))
         self.v_fs_x = tk.StringVar(value="" if fs["click_x"] is None else str(fs["click_x"]))
         self.v_fs_y = tk.StringVar(value="" if fs["click_y"] is None else str(fs["click_y"]))
-        f = self.card(page, "FAILSAFE",
+        for var in (self.v_fs_min, self.v_fs_sec, self.v_fs_x, self.v_fs_y):
+            var.trace_add("write", lambda *_: self.save_soon())
+
+        self.v_chest = {}
+        for key in ("chest1", "chest2"):
+            cur = tv("Female Raid", key)
+            vx = tk.StringVar(value="" if cur is None else str(cur[0]))
+            vy = tk.StringVar(value="" if cur is None else str(cur[1]))
+            for v in (vx, vy):
+                v.trace_add("write", lambda *_: self.save_soon())
+            self.v_chest[key] = (vx, vy)
+        self._chest_saved = {k: tv("Female Raid", k) for k in self.v_chest}
+        self.fs_slot = tk.Frame(page, bg=page.cget("bg"))
+        self.fs_slot.pack(fill="x")
+        self.build_fs_slot()
+
+        # section 4: asset override
+        a = self.card(page, "ASSET OVERRIDE",
+                      "Detection not working? Replace the macro's pictures with your own screenshots.")
+        self.flat_button(a, "Open", self.open_asset_window).pack(anchor="w")
+        tk.Frame(a, height=10, bg=App.CARD).pack()
+        self.v_fix_loot = tk.BooleanVar(value=bool(settings.get("fix_loot")))
+        row = tk.Frame(a, bg=App.CARD)
+        row.pack(fill="x", pady=(0, 2))
+        sw = ToggleSwitch(row, self.v_fix_loot, self.on_fix_loot, parent_bg=App.CARD)
+        sw.pack(side="right")
+        lbl = tk.Label(row, text="Fix loot tracking", font=(App.FONT, 10), fg=App.TEXT,
+                       bg=App.CARD, anchor="w", cursor="hand2")
+        lbl.pack(side="left")
+        lbl.bind("<Button-1>", sw.flip)
+        tk.Label(row, text="Beta", font=(App.FONT, 7, "bold"), fg=ModernDropdown.BETA_FG,
+                 bg=ModernDropdown.BETA_BG, padx=6, pady=1).pack(side="left", padx=(8, 0))
+        self.hint(a, "Some UIs let you resize the loot drops, so the loot pictures no longer match. "
+                     "When on, every loot icon is looked for at many sizes. Costs a little extra time "
+                     "when the mission ends. Off by default.")
+
+    def on_fix_loot(self):
+        settings["fix_loot"] = bool(self.v_fix_loot.get())
+        save_stats()
+
+    def build_fs_slot(self):
+        """Failsafe card for missions, chest spots card while Female Raid is picked."""
+        for w in self.fs_slot.winfo_children():
+            w.destroy()
+        if settings["family"] == "Female Raid":
+            self.build_chest_card(self.fs_slot)
+        else:
+            self.build_failsafe_card(self.fs_slot)
+
+    def build_failsafe_card(self, parent):
+        f = self.card(parent, "FAILSAFE",
                       "If a mission lasts longer than the time below, the macro spams ability 2, "
                       "waits 15s, looks down and clicks until the retry button shows up.")
 
@@ -4582,21 +5120,109 @@ class SettingsWindow(tk.Toplevel):
         row2 = tk.Frame(f, bg=App.CARD)
         row2.pack(fill="x", pady=(6, 0))
         self.flat_button(row2, "Pick spot", self.pick_failsafe_spot).pack(side="left")
-        reset = tk.Label(row2, text="Use screen center", font=(App.FONT, 9), fg=App.SUB,
+        reset = tk.Label(row2, text="Use default (bottom center)", font=(App.FONT, 9), fg=App.SUB,
                          bg=App.CARD, cursor="hand2")
         reset.pack(side="left", padx=(14, 0))
         reset.bind("<Button-1>", lambda _e: self.clear_failsafe_spot())
         reset.bind("<Enter>", lambda _e: reset.configure(fg=App.TEXT))
         reset.bind("<Leave>", lambda _e: reset.configure(fg=App.SUB))
-        self.hint(f, "Where the failsafe clicks. Empty = the middle of the screen; a picked "
-                     "coordinate overrides it.")
-        for var in (self.v_fs_min, self.v_fs_sec, self.v_fs_x, self.v_fs_y):
-            var.trace_add("write", lambda *_: self.save_soon())
+        self.hint(f, "Where the failsafe clicks. Empty = middle of the X axis, 80% down the Y axis; "
+                     "a picked coordinate overrides it.")
 
-        # section 4: asset override
-        a = self.card(page, "ASSET OVERRIDE",
-                      "Detection not working? Replace the macro's pictures with your own screenshots.")
-        self.flat_button(a, "Open", self.open_asset_window).pack(anchor="w")
+    def build_chest_card(self, parent):
+        """Female Raid: where the chests are on the screen (the same two coordinates as
+        the Female Raid timings)."""
+        c = self.card(parent, "CHEST LOCATIONS",
+                      "Where the raid clicks to open the chests. Click Pick spot, then click on the "
+                      "chest on your screen.")
+        title = c.winfo_children()[0]               # the card title: put a yellow ! next to it
+        head = tk.Frame(c, bg=App.CARD)
+        head.pack(fill="x", before=title)
+        title.pack_forget()
+        title.pack(in_=head, side="left")
+        self.chest_warn = tk.Label(head, text="!", font=(App.FONT, 10, "bold"), fg="#facc15",
+                                   bg=App.CARD)
+        self.chest_warn.pack(side="left", padx=(6, 0))
+        self.update_chest_warning()
+        for key, label in (("chest1", "Chest 1"), ("chest2", "Chest 2")):
+            vx, vy = self.v_chest[key]
+            row = tk.Frame(c, bg=App.CARD)
+            row.pack(fill="x", pady=(8, 2))
+            tk.Label(row, text=label, font=(App.FONT, 10), fg=App.TEXT,
+                     bg=App.CARD).pack(side="left", padx=(0, 10))
+            for axis, var in (("X", vx), ("Y", vy)):
+                tk.Label(row, text=axis, font=(App.FONT, 9), fg=App.SUB,
+                         bg=App.CARD).pack(side="left", padx=(0, 4))
+                e = tk.Entry(row, textvariable=var, width=6, font=(App.FONT, 10), justify="center",
+                             bg=App.LOGBG, fg=App.TEXT, insertbackground=App.TEXT, relief="flat",
+                             highlightthickness=1, highlightbackground=App.BORDER,
+                             highlightcolor=App.ACCENT)
+                e.pack(side="left", ipady=3, padx=(0, 10))
+            row2 = tk.Frame(c, bg=App.CARD)
+            row2.pack(fill="x", pady=(4, 0))
+            self.flat_button(row2, "Pick spot",
+                             lambda k=key, l=label: self.pick_chest_spot(k, l)).pack(side="left")
+            clear = tk.Label(row2, text="Clear", font=(App.FONT, 9), fg=App.SUB, bg=App.CARD,
+                             cursor="hand2")
+            clear.pack(side="left", padx=(14, 0))
+            clear.bind("<Button-1>", lambda _e, k=key, l=label: self.clear_chest_spot(k, l))
+            clear.bind("<Enter>", lambda _e, w=clear: w.configure(fg=App.TEXT))
+            clear.bind("<Leave>", lambda _e, w=clear: w.configure(fg=App.SUB))
+        self.hint(c, "Chest 1 is needed for the raid. Whether chest 2 is opened too is set in "
+                     "Edit configs > Female Raid.")
+
+    def update_chest_warning(self):
+        """Yellow ! next to CHEST LOCATIONS while the Chest 1 coordinate is not provided."""
+        lbl = getattr(self, "chest_warn", None)
+        if lbl is None:
+            return
+        try:
+            vx, vy = self.v_chest["chest1"]
+            valid, val = parse_spot_text(CONFIG_INDEX["Female Raid"]["chest1"], [vx.get(), vy.get()])
+            if valid and val is not None:
+                lbl.configure(text="")
+            else:
+                lbl.configure(text="!")
+        except tk.TclError:
+            pass
+
+    def pick_chest_spot(self, key, label):
+        def picked(x, y):
+            self.v_chest[key][0].set(str(x))
+            self.v_chest[key][1].set(str(y))
+            self.commit()
+            self.say(f"{label} set to {x}, {y}", good=True)
+        pick_screen_spot(self, f"Click on {label}   (Esc to cancel)", picked)
+
+    def clear_chest_spot(self, key, label):
+        self.v_chest[key][0].set("")
+        self.v_chest[key][1].set("")
+        self.commit()
+        self.say(f"{label} cleared", good=True)
+
+    def commit_chests(self):
+        """Save the chest spots into the Female Raid timings (same place as Edit configs). Only a
+        changed spot is written, so an older value in these boxes never overwrites a newer one
+        that was set in Edit configs."""
+        store = settings["timings"].setdefault("Female Raid", {})
+        changed = False
+        for key, (vx, vy) in self.v_chest.items():
+            spec = CONFIG_INDEX["Female Raid"][key]
+            valid, val = parse_spot_text(spec, [vx.get(), vy.get()])
+            if not valid or val == self._chest_saved[key]:
+                continue
+            self._chest_saved[key] = val
+            if val == spec[3]:
+                store.pop(key, None)
+            else:
+                store[key] = val
+            changed = True
+        if not store:
+            settings["timings"].pop("Female Raid", None)
+        self.update_chest_warning()
+        if not changed:
+            return
+        save_timings()
 
     def open_asset_window(self):
         win = getattr(self, "asset_win", None)
@@ -4609,6 +5235,20 @@ class SettingsWindow(tk.Toplevel):
         except tk.TclError:
             pass
         self.asset_win = AssetOverrideWindow(self)
+
+    def open_guide_window(self):
+        fam = self.v_family.get()
+        win = getattr(self, "guide_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.set_family(fam)
+                win.deiconify()
+                win.lift()
+                win.focus_force()
+                return
+        except tk.TclError:
+            pass
+        self.guide_win = GuideWindow(self, fam)
 
     def open_config_window(self):
         win = getattr(self, "config_win", None)
@@ -4636,7 +5276,7 @@ class SettingsWindow(tk.Toplevel):
         self.v_fs_x.set("")
         self.v_fs_y.set("")
         self.commit()
-        self.say("Failsafe will click the middle of the screen", good=True)
+        self.say("Failsafe will click the default spot (X centre, 80% Y)", good=True)
 
     def on_move_shifted_pick(self, key):
         self.v_move_shifted.set(key)
@@ -4645,6 +5285,13 @@ class SettingsWindow(tk.Toplevel):
     def on_family_pick(self, key):
         self.v_family.set(key)
         self.commit()
+        self.build_fs_slot()
+        win = getattr(self, "guide_win", None)      # an open Guide window follows the pick
+        try:
+            if win is not None and win.winfo_exists():
+                win.set_family(key)
+        except tk.TclError:
+            pass
 
     # ----- themes tab -----
     def build_themes(self, page):
@@ -4691,7 +5338,11 @@ class SettingsWindow(tk.Toplevel):
         wh["graph_hours"] = min(MAX_GRAPH_HOURS, max(1, hours))
         wh["notify_error"] = bool(self.v_error.get())
         fam = self.v_family.get()
+        old_fam = settings["family"]
         settings["family"] = fam if fam in FAMILIES else DEFAULT_FAMILY
+        if (old_fam == "Female Raid") != (settings["family"] == "Female Raid"):
+            report_rebase()
+            push_stats(save=False)      # mission <-> raid counters on the main window
         self.app.refresh_labels()
         ms = self.v_move_shifted.get()
         settings["move_shifted"] = ms if ms in MOVE_SHIFTED_OPTIONS else DEFAULT_MOVE_SHIFTED
@@ -4710,7 +5361,8 @@ class SettingsWindow(tk.Toplevel):
                 fs["click_x"], fs["click_y"] = fx, fy
         except ValueError:
             if not self.v_fs_x.get().strip() and not self.v_fs_y.get().strip():
-                fs["click_x"] = fs["click_y"] = None     # both empty = screen center
+                fs["click_x"] = fs["click_y"] = None     # both empty = default spot
+        self.commit_chests()
         save_stats()
         # gentle warnings (it still saves what was typed)
         bad_url = bool(wh["url"]) and not webhook_url()
@@ -4812,7 +5464,8 @@ class ConfigEditorWindow(tk.Toplevel):
         super().__init__(settings_win)
         self.withdraw()
         self.sw = settings_win
-        self.section = CONFIG_SECTIONS[0]
+        self.section = (settings["config_section"] if settings.get("config_section") in CONFIG_SECTIONS
+                        else CONFIG_SECTIONS[0])      # opens on the part picked last time
         self.rows_section = self.section   # the part the boxes on screen belong to
         self.rows = {}              # key -> (spec, [StringVar], [Entry], name label)
         self.save_job = None
@@ -4884,7 +5537,10 @@ class ConfigEditorWindow(tk.Toplevel):
         active = " (active now)" if self.section == settings["family"] else ""
         self.info.configure(text=CONFIG_INFO[self.section] + active)
         group, card = None, None
+        hidden = CONFIG_HIDDEN.get(self.section, ())
         for spec in CONFIG_FIELDS[self.section]:
+            if spec[0] in hidden:
+                continue
             if spec[6] != group:
                 group = spec[6]
                 card = self._card(group)
@@ -5094,13 +5750,20 @@ class ConfigEditorWindow(tk.Toplevel):
             return
         self.commit()
         self.section = section
+        settings["config_section"] = section
+        save_stats()                    # remembered for the next time (also after a restart)
         self.build_rows()
 
     def reset_section(self):
         if self.save_job:
             self.after_cancel(self.save_job)
             self.save_job = None
-        settings["timings"].pop(self.section, None)
+        keep = {k: v for k, v in settings["timings"].get(self.section, {}).items()
+                if k in CONFIG_HIDDEN.get(self.section, ())}    # chest spots are not reset here
+        if keep:
+            settings["timings"][self.section] = keep
+        else:
+            settings["timings"].pop(self.section, None)
         save_timings()
         self.build_rows()
         self.say(f"{self.section}: back to the defaults.", good=True)
@@ -5114,6 +5777,271 @@ class ConfigEditorWindow(tk.Toplevel):
     def close(self):
         self.commit()
         self.destroy()
+
+
+class GuideWindow(tk.Toplevel):
+    """Guide: shows guides/build_<name>.md of the picked config (Blood Awakening -> build_blood.md,
+    see GUIDE_NAMES). No tabs, just the one page.
+    Markdown: # headings, **bold**, *italic*, `code`, ``` blocks, - / 1. lists, > quotes, ---, [links](url),
+    and pictures on their own line: ![text](images/pic.png) - the path is inside the guides folder
+    (png / jpg / webp / bmp / gif), big pictures are shrunk to fit the window width."""
+
+    def __init__(self, settings_win, family):
+        super().__init__(settings_win)
+        self.withdraw()
+        self.sw = settings_win
+        self.family = family
+        self.title(f"ymir - guide - {family}")
+        try:
+            self.iconbitmap(asset_path(ICON_FILE))
+        except (tk.TclError, OSError):
+            pass
+        self.configure(bg=App.BG)
+        self.transient(settings_win)
+        self.attributes("-topmost", True)
+        self.minsize(460, 400)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+        wrap = tk.Frame(self, bg=App.CARD, highlightbackground=App.BORDER,
+                        highlightthickness=App.CARD_BW)
+        wrap.pack(side="top", fill="both", expand=True, padx=18, pady=16)
+        self.text = tk.Text(wrap, bg=App.CARD, fg=App.TEXT, font=(App.FONT, 10), wrap="word",
+                            relief="flat", bd=0, padx=16, pady=12, cursor="arrow",
+                            highlightthickness=0, spacing1=2, spacing3=2)
+        scroll = ttk.Scrollbar(wrap, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+        self.setup_tags()
+        self.dividers = []          # ridge lines (# / ##) embedded in the text, stretched to the window width
+        self.div_end = "1.0"
+        self.photos = []            # keeps the shown pictures alive (tk drops them otherwise)
+        self.has_images = False
+        self.img_w = 0              # window width the pictures were scaled for
+        self.refit_job = None
+        self.text.bind("<Configure>", lambda _e: self.on_resize(), add="+")
+        self.text.bind("<Key>", lambda e: "break" if e.state & 4 == 0 else None)   # read-only
+        self.bind("<MouseWheel>", lambda e: self.text.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+
+        self.geometry(f"560x640+{settings_win.winfo_x() + 40}+{settings_win.winfo_y() + 40}")
+        self.load()
+        style_title_bar(self, App.BG)
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+
+    def setup_tags(self):
+        t, f = self.text, App.FONT
+        t.tag_configure("h1", font=(f, 16, "bold"), spacing1=10, spacing3=6)
+        t.tag_configure("h2", font=(f, 13, "bold"), foreground=App.ACCENT_TEXT, spacing1=10, spacing3=4)
+        t.tag_configure("h3", font=(f, 11, "bold"), spacing1=8, spacing3=2)
+        t.tag_configure("bold", font=(f, 10, "bold"))
+        t.tag_configure("italic", font=(f, 10, "italic"))
+        t.tag_configure("bolditalic", font=(f, 10, "bold italic"))
+        t.tag_configure("code", font=(App.MONO, 9), background=App.LOGBG, foreground=App.ACCENT_SOFT)
+        t.tag_configure("codeblock", font=(App.MONO, 9), background=App.LOGBG, lmargin1=12,
+                        lmargin2=12, spacing1=0, spacing3=0)
+        t.tag_configure("quote", foreground=App.SUB, lmargin1=14, lmargin2=14)
+        t.tag_configure("bullet", lmargin1=14, lmargin2=30)
+        t.tag_configure("rule", font=(f, 4), foreground=App.BORDER)
+        t.tag_configure("dim", foreground=App.SUB)
+        t.tag_configure("link", foreground=App.ACCENT_SOFT, underline=True)
+        t.tag_bind("link", "<Enter>", lambda _e: t.configure(cursor="hand2"))
+        t.tag_bind("link", "<Leave>", lambda _e: t.configure(cursor="arrow"))
+
+    def set_family(self, family):
+        self.family = family
+        self.title(f"ymir - guide - {family}")
+        self.load()
+
+    def load(self):
+        name = GUIDE_NAMES.get(self.family, re.sub(r"\W+", "_", self.family.lower()))
+        fname = f"build_{name}.md"
+        try:
+            with open(guide_path(fname), "r", encoding="utf-8-sig") as fh:
+                md = fh.read()
+        except (OSError, UnicodeDecodeError):
+            md = None
+        t = self.text
+        t.configure(state="normal")
+        for d in self.dividers:
+            d.destroy()
+        self.dividers = []
+        self.photos = []
+        self.has_images = False
+        t.delete("1.0", "end")
+        self.div_end = "1.0"
+        if md is None:
+            t.insert("end", f"Nothing here yet.\n", "h3")
+            t.insert("end", f"Add {GUIDE_FOLDER}/{fname} next to the macro and it shows up here.", "dim")
+        else:
+            self.render(md)
+        t.configure(state="disabled")
+        t.yview_moveto(0)
+
+    # ----- pictures -----
+    def on_resize(self):
+        self.fit_dividers()
+        w = self.text.winfo_width()
+        if self.has_images and abs(w - self.img_w) > 24:      # re-scale the pictures to the new width
+            if self.refit_job:
+                self.after_cancel(self.refit_job)
+            self.refit_job = self.after(200, self.refit_images)
+
+    def refit_images(self):
+        self.refit_job = None
+        if not self.winfo_exists():
+            return
+        frac = self.text.yview()[0]
+        self.load()
+        self.text.yview_moveto(frac)
+
+    def load_image(self, rel):
+        """guides/<rel> -> tk.PhotoImage scaled to the window width (no PIL needed: cv2 decodes it)."""
+        rel = urllib.parse.unquote(rel.strip()).replace("\\", "/")
+        while rel.startswith("./"):
+            rel = rel[2:]
+        try:
+            data = np.fromfile(guide_path(rel), dtype=np.uint8)
+            img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+        except (OSError, ValueError):
+            return None
+        if img is None:
+            return None
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        if img.shape[2] == 4:                       # transparent picture: blend onto the card colour
+            try:
+                c = App.CARD.lstrip("#")
+                bg = np.array([int(c[4:6], 16), int(c[2:4], 16), int(c[0:2], 16)], dtype=np.float32)
+            except (ValueError, IndexError, AttributeError):
+                bg = np.zeros(3, dtype=np.float32)
+            a = img[:, :, 3:4].astype(np.float32) / 255.0
+            img = (img[:, :, :3].astype(np.float32) * a + bg * (1 - a)).astype(np.uint8)
+        elif img.dtype != np.uint8:
+            img = cv2.convertScaleAbs(img, alpha=255.0 / max(1, float(img.max())))
+        tw = self.text.winfo_width()
+        self.img_w = tw
+        max_w = max(120, (tw if tw > 100 else 520) - 56)
+        h, w = img.shape[:2]
+        if w > max_w:
+            img = cv2.resize(img, (max_w, max(1, int(h * max_w / w))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", img)
+        if not ok:
+            return None
+        return tk.PhotoImage(data=base64.b64encode(buf.tobytes()))
+
+    # ----- ridges between sections -----
+    def fit_dividers(self):
+        w = max(40, self.text.winfo_width() - 40)
+        for d in self.dividers:
+            d.configure(width=w)
+
+    def divider(self, kind):
+        """kind 'h1': thick accent bar under a # title. 'h2': double ridge line above a ## section."""
+        t = self.text
+        if kind == "h1":
+            box = tk.Frame(t, height=3, bg=App.ACCENT)
+        else:
+            box = tk.Frame(t, height=5, bg=App.CARD)
+            box.pack_propagate(False)
+            tk.Frame(box, height=1, bg=App.BORDER).pack(side="top", fill="x")
+            tk.Frame(box, height=1, bg=App.CARD).pack(side="top", fill="x")
+            tk.Frame(box, height=2, bg=App.BORDER).pack(side="top", fill="x")
+        box.configure(width=max(40, t.winfo_width() - 40))
+        self.dividers.append(box)
+        t.window_create("end", window=box, align="center")
+        t.insert("end", "\n", "rule")
+        self.div_end = t.index("end-1c")
+
+    # ----- tiny markdown renderer -----
+    INLINE = re.compile(r"(\*\*\*.+?\*\*\*|\*\*.+?\*\*|(?<![\w*])\*[^*\s][^*]*?\*(?![\w*])|`[^`]+`|\[[^\]]+\]\([^)]+\))")
+
+    def inline(self, text, *tags):
+        t = self.text
+        pos = 0
+        for m in self.INLINE.finditer(text):
+            if m.start() > pos:
+                t.insert("end", text[pos:m.start()], tags)
+            tok = m.group(0)
+            if tok.startswith("***"):
+                t.insert("end", tok[3:-3], tags + ("bolditalic",))
+            elif tok.startswith("**"):
+                t.insert("end", tok[2:-2], tags + ("bold",))
+            elif tok.startswith("`"):
+                t.insert("end", tok[1:-1], tags + ("code",))
+            elif tok.startswith("["):
+                label, url = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok).groups()
+                tag = f"link{len(t.tag_names())}"
+                t.tag_configure(tag, foreground=App.ACCENT_SOFT, underline=True)
+                t.tag_bind(tag, "<Button-1>", lambda _e, u=url: webbrowser.open(u))
+                t.tag_bind(tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+                t.tag_bind(tag, "<Leave>", lambda _e: t.configure(cursor="arrow"))
+                t.insert("end", label, tags + (tag,))
+            else:
+                t.insert("end", tok[1:-1], tags + ("italic",))
+            pos = m.end()
+        if pos < len(text):
+            t.insert("end", text[pos:], tags)
+
+    def render(self, md):
+        t = self.text
+        in_code = False
+        for raw in md.replace("\r\n", "\n").split("\n"):
+            line = raw.rstrip()
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code:
+                t.insert("end", (line or " ") + "\n", "codeblock")
+                continue
+            stripped = line.strip()
+            if not stripped:
+                t.insert("end", "\n", "dim")
+                continue
+            m = re.fullmatch(r'!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)', stripped)
+            if m:
+                self.has_images = True
+                photo = self.load_image(m.group(2))
+                if photo is None:
+                    t.insert("end", f"[picture not found: {m.group(2)}]\n", "dim")
+                else:
+                    self.photos.append(photo)
+                    t.image_create("end", image=photo, padx=0, pady=6)
+                    t.insert("end", "\n")
+                continue
+            m = re.match(r"(#{1,3})\s+(.*)", stripped)
+            if m:
+                level = len(m.group(1))
+                if level == 2 and t.index("end-1c") not in ("1.0", self.div_end):
+                    self.divider("h2")      # ridge marks where a new ## section starts
+                self.inline(m.group(2), f"h{level}")
+                t.insert("end", "\n")
+                if level == 1:
+                    self.divider("h1")      # bar under the # title
+                continue
+            if re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", stripped):
+                t.insert("end", "\u2500" * 48 + "\n", "rule")
+                continue
+            m = re.match(r"[-*+]\s+(.*)", stripped)
+            if m:
+                indent = (len(line) - len(line.lstrip())) // 2
+                t.insert("end", "\u2022 ", "bullet")
+                self.inline(m.group(1), "bullet")
+                t.insert("end", "\n")
+                continue
+            m = re.match(r"(\d+)[.)]\s+(.*)", stripped)
+            if m:
+                t.insert("end", f"{m.group(1)}. ", "bullet")
+                self.inline(m.group(2), "bullet")
+                t.insert("end", "\n")
+                continue
+            if stripped.startswith(">"):
+                self.inline(stripped.lstrip("> ").strip(), "quote")
+                t.insert("end", "\n")
+                continue
+            self.inline(stripped, )
+            t.insert("end", "\n")
 
 
 ASSET_LIST = (
@@ -5228,6 +6156,83 @@ def remove_override_picture(filename):
         return False
 
 
+# ------------- asset test (Asset override window > Test) -------------
+def asset_test_entries():
+    """[(file name, {look: picture}, threshold, mask function, size kind)] for every picture in
+    ASSET_LIST, loaded the way the macro loads it (your own pictures from asset_override win).
+    A picture that can't be loaded gets an empty dict."""
+    rules = {TEMPLATE_FILE: (THRESHOLD, None, "retry"),
+             ALT_RETRY_FILE: (ALT_RETRY_THRESHOLD, None, "retry"),
+             START_TEMPLATE_FILE: (START_THRESHOLD, None, None),
+             SHIKI_ABILITY4_FILE: (SHIKI_ABILITY4_THRESHOLD, None, None),
+             GRAB_FILE: (GRAB_THRESHOLD, red_mask, None),
+             RAID_SKIP_FILE: (RAID_SKIP_THRESHOLD, None, None),
+             RAID_START_FILE: (RAID_START_THRESHOLD, None, None),
+             RAID_FINISH_FILE: (RAID_FINISH_THRESHOLD, None, None),
+             RAID_HEATWAVE_FILE: (RAID_HEATWAVE_THRESHOLD, None, None)}
+    for f in RESULT_FILES.values():
+        rules[f] = (RESULT_THRESHOLD, gold_mask, None)
+    for f in LOOT_FILES.values():
+        rules[f] = (LOOT_THRESHOLD, None, "loot")
+    entries = []
+    for _label, filename in ASSET_LIST:
+        thr, mask, kind = rules.get(filename, (0.8, None, None))
+        try:
+            if mask:                                   # text pictures: matched as a colour mask
+                tpls = {"normal": mask(load_template(filename))}
+            else:
+                tpls = load_quality_templates(filename)
+        except FileNotFoundError:
+            tpls = {}
+        if filename == ALT_RETRY_FILE and tpls:        # the RETRY word alone, like load_alt_retry
+            x0, x1 = ALT_RETRY_WORD_COLS
+            for quality in list(tpls):
+                name = filename if quality == "normal" else os.path.join(LOW_FOLDER, filename)
+                if not override_path(name) and 0 <= x0 < x1 <= tpls[quality].shape[1]:
+                    tpls[quality + " word"] = tpls[quality][:, x0:x1]
+        entries.append((filename, tpls, thr, mask, kind))
+    return entries
+
+
+def asset_test_scan(screen, entries, scale):
+    """Look for every picture on one screenshot (already scaled to 1080p size).
+    Returns {file name: True (seen) / False (not seen) / None (no picture)}."""
+    relax_by = SCALE_THRESHOLD_RELAX if abs(scale - 1.0) > 0.01 else 0.0
+    fix = bool(settings.get("fix_loot"))
+    sources, smalls, out = {}, {}, {}
+    for filename, tpls, thr, mask, kind in entries:
+        if not tpls:
+            out[filename] = None
+            continue
+        thr -= relax_by
+        sizes = None
+        if kind == "retry" and relax_by:
+            sizes = RETRY_SCALES
+        elif kind == "loot" and fix:
+            sizes = LOOT_FIX_SCALES
+            thr -= LOOT_FIX_RELAX
+        if mask not in sources:
+            sources[mask] = mask(screen) if mask else screen
+        src = sources[mask]
+        seen = False
+        for tpl in tpls.values():
+            if sizes:
+                if mask not in smalls:
+                    smalls[mask] = cv2.resize(src, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+                m, _size = _any_size_match(src, smalls[mask], tpl, sizes)
+                score = m[2] if m else -1.0
+            else:
+                th, tw = tpl.shape[:2]
+                if th > src.shape[0] or tw > src.shape[1]:
+                    continue
+                score = cv2.minMaxLoc(cv2.matchTemplate(src, tpl, cv2.TM_CCOEFF_NORMED))[1]
+            if score >= thr:
+                seen = True
+                break
+        out[filename] = seen
+    return out
+
+
 class AssetOverrideWindow(tk.Toplevel):
     """Every picture the macro looks for, with a thumbnail and a Change button. A picture chosen
     here is saved into asset_override with the right name, so the macro uses it instead of the
@@ -5239,6 +6244,13 @@ class AssetOverrideWindow(tk.Toplevel):
         self.withdraw()
         self.sw = settings_win
         self.thumbs = []                  # keep the PhotoImages alive
+        self.testing = False              # the Test button: look for the pictures on screen, live
+        self.test_seen = {}               # file name -> True / False / None, written by the test thread
+        self.test_rect = None             # where this window is (it is blacked out of the screenshot)
+        self.test_dirty = False           # a picture changed: the test thread loads them again
+        self.test_stop = None
+        self.test_job = None
+        self.indicators = {}              # file name -> the little "Seen / Not seen" label
         self.title("ymir - assets")
         try:
             self.iconbitmap(asset_path(ICON_FILE))
@@ -5253,6 +6265,8 @@ class AssetOverrideWindow(tk.Toplevel):
         bottom = tk.Frame(self, bg=App.BG)
         bottom.pack(side="bottom", fill="x", padx=18, pady=(8, 14))
         self.sw.flat_button(bottom, "Open folder", open_override_folder).pack(side="left")
+        self.test_btn = self.sw.flat_button(bottom, "Test", self.toggle_test)
+        self.test_btn.pack(side="left", padx=(8, 0))
         self.note = tk.Label(bottom, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
                              anchor="w", justify="left", wraplength=250)
         self.note.pack(side="left", padx=(12, 0), fill="x", expand=True)
@@ -5342,6 +6356,8 @@ class AssetOverrideWindow(tk.Toplevel):
         for child in self.inner.winfo_children():
             child.destroy()
         self.thumbs = []
+        self.indicators = {}
+        self.test_dirty = True            # (a picture may have changed: the test loads them again)
         for label, filename in ASSET_LIST:
             if label.startswith("Loot:") == (self.tab == "Loot"):
                 self._row(label, filename)
@@ -5364,8 +6380,15 @@ class AssetOverrideWindow(tk.Toplevel):
                      bg=App.LOGBG).pack(expand=True)
         info = tk.Frame(row, bg=App.CARD)
         info.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        tk.Label(info, text=label, font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
-                 anchor="w").pack(fill="x")
+        title = tk.Frame(info, bg=App.CARD)
+        title.pack(fill="x")
+        tk.Label(title, text=label, font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
+                 anchor="w").pack(side="left")
+        if self.testing:                  # the live "Seen / Not seen" light, only while Test is on
+            ind = tk.Label(title, text="", font=(App.FONT, 8, "bold"), bg=App.CARD, anchor="w")
+            ind.pack(side="left", padx=(10, 0))
+            self.indicators[filename] = ind
+            self._paint(filename, ind)
         tk.Label(info, text="Your picture" if custom else "Built-in", font=(App.FONT, 8),
                  fg=App.ACCENT if custom else App.SUB, bg=App.CARD, anchor="w").pack(fill="x")
         btns = tk.Frame(row, bg=App.CARD)
@@ -5386,6 +6409,125 @@ class AssetOverrideWindow(tk.Toplevel):
             reset.bind("<Leave>", lambda _e, w=reset: w.configure(fg=App.SUB))
         for w in (row, info, box):
             w.bind("<MouseWheel>", self._wheel)
+
+    # ----- Test: is the picture on the screen right now? -----
+    def _paint(self, filename, lbl):
+        v = self.test_seen.get(filename, "wait")
+        if v == "wait":
+            lbl.configure(text="\u2026 checking", fg=App.SUB)
+        elif v is None:
+            lbl.configure(text="no picture", fg=App.SUB)
+        elif v:
+            lbl.configure(text="\u25cf Seen", fg="#34d399")
+        else:
+            lbl.configure(text="\u25cb Not seen", fg=App.SUB)
+
+    def toggle_test(self):
+        self.stop_test() if self.testing else self.start_test()
+
+    def start_test(self):
+        global _scale
+        _scale = _screen_scale()          # your own pictures are scaled with it when they are loaded
+        self.testing = True
+        self.test_seen = {}
+        self.test_dirty = True
+        self.test_rect = (self.winfo_rootx(), self.winfo_rooty(), self.winfo_width(), self.winfo_height())
+        self.test_stop = threading.Event()
+        threading.Thread(target=self._test_worker, args=(self.test_stop,), daemon=True).start()
+        self.test_btn.configure(text="Stop test", fg="#34d399")
+        self.note.configure(text="Test is on: open the game and the lights show what the macro "
+                                 "sees. Seen pictures are also printed in the log.", fg=App.SUB)
+        log("Asset test: ON - looking for the pictures on your screen")
+        self.refresh()                    # adds the indicators
+        self.test_job = self.after(250, self._poll_test)
+
+    def stop_test(self):
+        if self.test_stop:
+            self.test_stop.set()
+            self.test_stop = None
+        if self.test_job:
+            try:
+                self.after_cancel(self.test_job)
+            except tk.TclError:
+                pass
+            self.test_job = None
+        if not self.testing:
+            return
+        self.testing = False
+        try:
+            self.test_btn.configure(text="Test", fg=App.ACCENT_TEXT)
+            self.note.configure(text="Test stopped.", fg=App.SUB)
+            self.refresh()                # removes the indicators
+        except tk.TclError:
+            pass                          # the window is closing
+        log("Asset test: OFF")
+
+    def _poll_test(self):
+        self.test_job = None
+        if not self.testing:
+            return
+        try:
+            self.test_rect = (self.winfo_rootx(), self.winfo_rooty(),
+                              self.winfo_width(), self.winfo_height())
+            for filename, lbl in list(self.indicators.items()):
+                self._paint(filename, lbl)
+        except tk.TclError:
+            return
+        self.test_job = self.after(250, self._poll_test)
+
+    def _test_worker(self, stop):
+        """Own thread + own screen grabber, so it never gets in the way of the macro. Looks at the
+        screen about 3 times a second and logs \"<file> is seen\" when a picture shows up."""
+        try:
+            sct = mss.mss()
+        except Exception as e:  # noqa: BLE001
+            log(f"Asset test: could not read the screen ({e})")
+            return
+        try:
+            mon = sct.monitors[MONITOR_INDEX]
+            scale = FORCE_SCALE if FORCE_SCALE else mon["height"] / BASE_HEIGHT
+            entries, was_seen = None, set()
+            while not stop.is_set():
+                if entries is None or self.test_dirty:
+                    self.test_dirty = False
+                    entries = asset_test_entries()
+                img = cv2.cvtColor(np.array(sct.grab(mon)), cv2.COLOR_BGRA2BGR)
+                if IS_MAC and img.shape[1] != mon["width"]:
+                    img = cv2.resize(img, (mon["width"], mon["height"]), interpolation=cv2.INTER_AREA)
+                rect = self.test_rect
+                if rect:                  # black out this window: its thumbnails would match themselves
+                    x0, y0 = max(0, rect[0] - mon["left"]), max(0, rect[1] - mon["top"])
+                    x1, y1 = x0 + rect[2] + 8, y0 + rect[3] + 8
+                    img[y0:y1, x0:x1] = 0
+                if abs(scale - 1.0) > 0.01:
+                    interp = cv2.INTER_AREA if scale > 1 else cv2.INTER_CUBIC
+                    img = cv2.resize(img, None, fx=1 / scale, fy=1 / scale, interpolation=interp)
+                result = asset_test_scan(img, entries, scale)
+                for filename, v in result.items():
+                    if v and filename not in was_seen:
+                        log(f"{filename} is seen")
+                was_seen = {f for f, v in result.items() if v}
+                self.test_seen = result
+                stop.wait(0.3)
+        except Exception as e:  # noqa: BLE001
+            log(f"Asset test stopped: {e}")
+        finally:
+            try:
+                sct.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def destroy(self):
+        if self.test_stop:
+            self.test_stop.set()
+            self.test_stop = None
+        if self.test_job:
+            try:
+                self.after_cancel(self.test_job)
+            except tk.TclError:
+                pass
+            self.test_job = None
+        super().destroy()
 
     def change(self, filename, label):
         # the dialog is owned by this (always-on-top) window, so it opens above every macro window
