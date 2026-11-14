@@ -317,8 +317,7 @@ SHIKI_ABILITY4_SPAM_TIME = 2.0       # spam ability 4 this long once the icon is
 SHIKI_ABILITY4_SPAM_INTERVAL = 0.1   # seconds between those ability 4 presses
 
 # --- Movement (every config): dashing copied from a recorded macro, Space spammed non-stop ---
-UNIVERSAL_DASH_TIME = 14.0        # seconds of spamming
-LEGACY_DASH_TIME = 10.0           # Movement > Legacy mode: the dash is spammed this long instead
+UNIVERSAL_DASH_TIME = 8.2         # seconds of spamming
 SHIFT_LOCK_FIX_HOLD = 0.06        # Movement > Fix shift lock at start: how long ctrl is held
 SHIFT_LOCK_FIX_SETTLE = 0.15      # ... and the pause after it, before anything else happens
 UNIVERSAL_DASH_HOLD = (0.065, 0.09)  # how long each Space press is held
@@ -456,8 +455,6 @@ CONFIG_FIELDS = {
            "The retry button is clicked over and over this long instead of once."),
         _f("retry_click_interval", "Retry click interval", "sec", RETRY_CLICK_INTERVAL, 0.02, 2,
            "Retry button", "Pause between those clicks."),
-        _f("legacy_mode", "Legacy mode", "bool", False, 0, 1, "Legacy",
-           "On: the dash is spammed for 10s instead of 14s (the 'Dash spam time' above is ignored)."),
         _f("fix_shift_lock", "Fix shift lock at start", "bool", False, 0, 1, "Shift lock",
            "On: ctrl is pressed once the moment the mission starts (before anything else)."),
     ],
@@ -2999,12 +2996,8 @@ def run_mission():
     blood = fam == "Blood Awakening"
 
     set_step(1)
-    if tv("Movement", "legacy_mode"):
-        dash_time = LEGACY_DASH_TIME
-        log(f"Movement: legacy mode - spamming dash for {dash_time:g}s")
-    else:
-        dash_time = tv("Movement", "dash_time")
-        log(f"Movement: spamming dash for {dash_time:g}s")
+    dash_time = tv("Movement", "dash_time")
+    log(f"Movement: spamming dash for {dash_time:g}s")
     spam_recorded_dash(KEY_DASH, dash_time)
 
     set_step(2)
