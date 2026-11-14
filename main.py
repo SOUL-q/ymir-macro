@@ -136,7 +136,7 @@ else:
     keyboard = _MacKeyboard()
 
 # ----------------------------- SETTINGS ---------------------------------
-VERSION = "v1.4.1"        # release version tag
+VERSION = "v1.4.2"        # release version tag
                           # (shown in the footer, next to "Always on top")
 
 # --- Update checker (footer > Updates) ---
@@ -318,9 +318,12 @@ SHIKI_ABILITY4_SPAM_INTERVAL = 0.1   # seconds between those ability 4 presses
 
 # --- Movement (every config): dashing copied from a recorded macro, Space spammed non-stop ---
 UNIVERSAL_DASH_TIME = 14.0        # seconds of spamming
+LEGACY_DASH_TIME = 10.0           # Movement > Legacy mode: the dash is spammed this long instead
+SHIFT_LOCK_FIX_HOLD = 0.06        # Movement > Fix shift lock at start: how long ctrl is held
+SHIFT_LOCK_FIX_SETTLE = 0.15      # ... and the pause after it, before anything else happens
 UNIVERSAL_DASH_HOLD = (0.065, 0.09)  # how long each Space press is held
 UNIVERSAL_DASH_PRESS_GAP = (0.05, 0.08)  # pause between two presses
-UNIVERSAL_ABILITY4_SPAM_TIME = 3.0      # Universal: spam ability 4 this long after looking down
+UNIVERSAL_ABILITY4_SPAM_TIME = 2.0      # Universal: spam ability 4 this long after looking down
 UNIVERSAL_ABILITY4_SPAM_INTERVAL = 0.1  # seconds between those ability 4 presses
 # Universal family: right after ability 3: ctrl, mouse dragged down (LOOK_DOWN_TIME), ctrl again (forces the player to look down),
 # then ability 4 spammed for UNIVERSAL_ABILITY4_SPAM_TIME, then the shifting sequence goes on as usual (no buying time, no icon check)
@@ -453,6 +456,10 @@ CONFIG_FIELDS = {
            "The retry button is clicked over and over this long instead of once."),
         _f("retry_click_interval", "Retry click interval", "sec", RETRY_CLICK_INTERVAL, 0.02, 2,
            "Retry button", "Pause between those clicks."),
+        _f("legacy_mode", "Legacy mode", "bool", False, 0, 1, "Legacy",
+           "On: the dash is spammed for 10s instead of 14s (the 'Dash spam time' above is ignored)."),
+        _f("fix_shift_lock", "Fix shift lock at start", "bool", False, 0, 1, "Shift lock",
+           "On: ctrl is pressed once the moment the mission starts (before anything else)."),
     ],
     "Shiki": [
         _skip_ability2_field(),
@@ -2111,8 +2118,9 @@ def _mouse_move_down(pixels):
         pydirectinput.moveRel(0, int(pixels), _pause=False)
 
 
-def look_down(check, seconds=None, pixels=None):
+def look_down(check, seconds=None, pixels=None, settle=0.15):
     """Press ctrl, move the mouse down for `seconds` (default LOOK_DOWN_TIME), press ctrl again.
+    `settle` = pause after the second ctrl (0 = return the moment the look down has ended).
     `check` is called all the time (stop / pause handling, may raise SystemExit)."""
     seconds = LOOK_DOWN_TIME if seconds is None else seconds
     pixels = LOOK_DOWN_PIXELS if pixels is None else pixels
@@ -2137,10 +2145,26 @@ def look_down(check, seconds=None, pixels=None):
         _mouse_move_down(pixels)
         time.sleep(LOOK_DOWN_STEP)
     press_ctrl()
-    end = time.time() + 0.15                 # let the cursor unlock before clicking
+    end = time.time() + settle               # let the cursor unlock before clicking
     while time.time() < end:
         check()
         time.sleep(0.01)
+
+
+def fix_shift_lock(check):
+    """Movement > Fix shift lock at start: press ctrl once (the very start of a mission)."""
+    pydirectinput.keyDown(LOOK_DOWN_KEY)
+    try:
+        end = time.time() + SHIFT_LOCK_FIX_HOLD
+        while time.time() < end:
+            check()
+            time.sleep(0.005)
+    finally:
+        pydirectinput.keyUp(LOOK_DOWN_KEY)
+    end = time.time() + SHIFT_LOCK_FIX_SETTLE
+    while time.time() < end:
+        check()
+        time.sleep(0.005)
 
 
 def look_up(check, total=None, pixels=None):
@@ -2947,6 +2971,11 @@ def run_mission():
     # the family (abilities) decides what happens from ability 3 on
     fam = settings["family"]
 
+    if tv("Movement", "fix_shift_lock"):
+        show("Fixing shift lock", "ctrl once")
+        log("Fix shift lock: ctrl pressed once")
+        fix_shift_lock(lambda: tick(scan_retry=False))
+
     if fam == "Female Raid":
         raid_routine()          # never returns: ends with RetryFound / stop
 
@@ -2970,8 +2999,12 @@ def run_mission():
     blood = fam == "Blood Awakening"
 
     set_step(1)
-    dash_time = tv("Movement", "dash_time")
-    log(f"Movement: spamming dash for {dash_time:g}s")
+    if tv("Movement", "legacy_mode"):
+        dash_time = LEGACY_DASH_TIME
+        log(f"Movement: legacy mode - spamming dash for {dash_time:g}s")
+    else:
+        dash_time = tv("Movement", "dash_time")
+        log(f"Movement: spamming dash for {dash_time:g}s")
     spam_recorded_dash(KEY_DASH, dash_time)
 
     set_step(2)
@@ -3011,7 +3044,8 @@ def run_mission():
             show("Looking down", "ctrl, mouse down, ctrl")
             log("Universal: looking down (ctrl, mouse down, ctrl)")
             look_down(lambda: tick(scan_retry=False),
-                      tv("Universal", "look_time"), tv("Universal", "look_pixels"))
+                      tv("Universal", "look_time"), tv("Universal", "look_pixels"),
+                      settle=0)      # ability 4 right when the look down ends, no delay
             set_step(5)
             u4_time = tv("Universal", "ability4_time")
             show("Ability 4", f"Spamming ability 4 for {u4_time:g}s")
