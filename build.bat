@@ -29,6 +29,8 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin ^
     --name ymir ^
     --icon "image\ymir.ico" ^
     --add-data "image;image" ^
+    --add-data "change.md;." ^
+    --add-data "guides;guides" ^
     main.py
 if errorlevel 1 (
     echo Build failed.
