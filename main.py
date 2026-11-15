@@ -136,7 +136,7 @@ else:
     keyboard = _MacKeyboard()
 
 # ----------------------------- SETTINGS ---------------------------------
-VERSION = "v1.4.2"        # release version tag
+VERSION = "v1.4.4"        # release version tag
                           # (shown in the footer, next to "Always on top")
 
 # --- Update checker (footer > Updates) ---
@@ -1154,8 +1154,8 @@ def post_webhook(text, png=None, ping=True, title="ymir", embed=None):
         body = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
     else:
-        payload["embeds"] = [{"title": title, "color": 0x3B82F6,
-                              "image": {"url": "attachment://stats.png"}}]
+        base = embed if embed is not None else {"title": title, "color": 0x3B82F6}
+        payload["embeds"] = [dict(base, image={"url": "attachment://stats.png"})]
         boundary = uuid.uuid4().hex
         body = b"".join([
             (f"--{boundary}\r\n"
@@ -1212,51 +1212,119 @@ def loot_parts(found):
 LOOT_PINK = 0xF472B6      # the embed colour when any tracked loot dropped
 
 
-def mission_embed(result, found):
-    """The stats shown in Discord after every mission / raid (text only, no picture).
-    Says Raid + Vessels while Female Raid is picked, Mission + Scrolls otherwise. Pink when any
-    of the tracked loot (scroll / vessel, fragments, serums) was found."""
+# Custom Discord emojis (from another server: needs "Use External Emojis" for @everyone in the channel).
+LOOT_EMOJI = {"scroll": "<:scroll:1502824781207310346>", "body": "<:body:1566849647677407352>",
+              "defence": "<:defence:1566849590752186480>",
+              "offence": "<:offence:1566849540211089428>",
+              "support": "<:support:1566849487173849188>",
+              "fragments": "<:fragments:1566862673713438851>",
+              "vessel": "<:ScarletBlossomVessel:1566848731134034172>",
+              "attack_serum": "<:AttackSerum:1566849853684715661>",
+              "armor_serum": "<:ArmoredSerum:1566849901071962163>",
+              "female_serum": "<:FemaleSerum:1566849755076759693>",
+              "beast_serum": "<:BeastSerum:1566849940641292499>",
+              "colossal_serum": "<:ColossalSerum:1566849808508002354>",
+              "serums": "<:SerumBag:1566875481523884305>"}
+
+
+def loot_name(kind):
+    """'attack_serum' -> 'Attack serum', 'body' -> 'Body'."""
+    return kind.replace("_", " ").capitalize()
+
+
+def mission_embed(result, found, mission_seconds=None):
+    """The stats shown in Discord after every mission / raid, laid out like the app's stat cards
+    (a screenshot is attached below them). Only the loot that can drop is shown:
+    missions -> fragments, scrolls, serums totals, then each fragment and serum;
+    Female Raid -> vessels, female serum, each fragment."""
     kind = result[0] if result else None
-    stats = counters()[0]
+    stats, _results, loot = counters()
     raid = settings["family"] == "Female Raid"
     word = "Raid" if raid else "Mission"
+    main_item = "vessel" if raid else "scroll"
+    serum_kinds = ("female_serum",) if raid else SERUM_KINDS
     snap = snapshot()
     done = snap["completed"] + snap["failed"]
     rate = f"{100 * snap['completed'] // done}%" if done else "-"
-    parts = loot_parts(found)
-    run = fmt_time(time.time() - report["t0"]) if report["t0"] else "-"
+    got = [f"{LOOT_EMOJI.get(k, '')} {loot_name(k)}".strip()
+           for k in (((main_item,) + serum_kinds + FRAGMENT_KINDS) if raid
+                     else ((main_item,) + FRAGMENT_KINDS + serum_kinds)) if k in found]
+    run = fmt_time(time.time() - report["t0"]) if report["t0"] else "--:--"
+    length = fmt_time(mission_seconds) if mission_seconds else "--:--"
+    head = {"completed": "Completed", "failed": "Failed"}.get(kind, "Result not detected")
 
-    def field(name, value):
-        return {"name": name, "value": str(value), "inline": True}
-    outcome = kind.capitalize() if kind else "Result not detected"
-    if parts:
-        color = LOOT_PINK
-        title = f"\U0001F495 {word} #{stats['missions']} - {outcome} - Loot!"
-        description = "**Loot found:** " + ", ".join(parts)
+    def field(name, value=""):
+        return {"name": name, "value": value or "​", "inline": True}
+
+    def emo(k, name=None):   # a loot count with its emoji, like the app's coloured dots
+        return field(name or k.upper(), f"{LOOT_EMOJI.get(k, '')} **{loot.get(k, 0)}**".strip())
+    if raid:   # vessels, female serum, then the 4 fragments
+        loot_fields = [emo("vessel", ui_word("scrolls").upper()), emo("female_serum", "FEMALE SERUM"),
+                       *(emo(k) for k in FRAGMENT_KINDS)]
     else:
-        color = {"completed": 0x34D399, "failed": 0xF87171}.get(kind, 0x7A8398)
-        title = f"{word} #{stats['missions']} - {outcome}"
-        description = "**Loot:** nothing"
+        loot_fields = [field("FRAGMENTS", f"{LOOT_EMOJI['fragments']} **{snap['fragments']}**"),
+                       emo("scroll", ui_word("scrolls").upper()),
+                       field("SERUMS", f"{LOOT_EMOJI['serums']} **{snap['serums']}**"),
+                       # below the totals: each fragment, then each serum (9 = 3 full rows)
+                       *(emo(k) for k in FRAGMENT_KINDS),
+                       *(emo(k, k.split("_")[0].upper()) for k in SERUM_KINDS)]
     return {
-        "title": title,
-        "color": color,
-        "description": description,
-        "fields": [field(ui_word("missions"), stats["missions"]), field("Completed", snap["completed"]),
-                   field("Failed", snap["failed"]), field("Success rate", rate),
-                   field(ui_word("scrolls"), snap["scrolls"]), field("Fragments", snap["fragments"]),
-                   field("Serums", snap["serums"])],
-        "footer": {"text": f"{word} run time {run}"},
+        "author": {"name": f"ymir {VERSION}"},
+        "title": f"{word} #{stats['missions']}  ·  {head}",
+        # purple completed, red failed, grey otherwise
+        "color": {"completed": 0xA855F7, "failed": 0xF87171}.get(kind, 0x7A8398),
+        "description": "**LOOT**  " + ("   ".join(got) if got else f"nothing this {word.lower()}"),
+        "fields": [field(ui_word("missions").upper(), f"**{stats['missions']}**"),
+                   field("COMPLETED", f"🟣 **{snap['completed']}**"),
+                   field("FAILED", f"🔴 **{snap['failed']}**"),
+                   field("SUCCESS RATE", f"**{rate}**"),
+                   field(ui_word("mission_time").upper(), f"`{length}`"),
+                   field("RUN TIME", f"`{run}`"),
+                   *loot_fields],
+        "footer": {"text": "ymir  ·  by soul.py"},
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
 
-def notify_mission_async(result, found):
+def roblox_area():
+    """Screen area inside the Roblox window (below its title bar) as an mss-style dict,
+    or None if Roblox isn't open or is minimized."""
+    u = ctypes.windll.user32
+    hwnd = u.FindWindowW(None, "Roblox")
+    rect = (ctypes.c_long * 4)()            # left, top, right, bottom
+    if not (hwnd and not u.IsIconic(hwnd) and u.GetClientRect(hwnd, rect) and rect[2] and rect[3]):
+        return None
+    w, h = rect[2], rect[3]
+    u.ClientToScreen(hwnd, rect)           # rect[0:2] becomes the client's top-left on screen
+    return {"left": rect[0], "top": rect[1], "width": w, "height": h}
+
+
+def grab_roblox():
+    """BGR screenshot of the inside of the Roblox window (no title bar, no taskbar); the whole
+    monitor if Roblox isn't open or is minimized. At most 1080 tall (Discord upload limit).
+    Uses its own mss instance, so it works from any thread and when the macro isn't running."""
+    with mss.mss() as sct:
+        area = roblox_area() or sct.monitors[MONITOR_INDEX]
+        shot = cv2.cvtColor(np.array(sct.grab(area)), cv2.COLOR_BGRA2BGR)
+    if shot.shape[0] > 1080:
+        f = 1080 / shot.shape[0]
+        shot = cv2.resize(shot, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    return shot
+
+
+def notify_mission_async(result, found, mission_seconds=None):
     if not webhook_url() or not settings["webhook"]["notify_mission"]:
         return
-    embed = mission_embed(result, found)
+    embed = mission_embed(result, found, mission_seconds)
+    try:
+        shot = grab_roblox()   # grab now (before the retry click); encode + send in background
+    except Exception as e:  # noqa: BLE001
+        log(f"Discord: no screenshot ({type(e).__name__}: {e})")
+        shot = None
 
     def work():
-        ok, msg = post_webhook("", ping=False, embed=embed)
+        png = None if shot is None else cv2.imencode(".png", shot)[1].tobytes()
+        ok, msg = post_webhook("", png=png, ping=False, embed=embed)
         if not ok:
             log(f"Discord: {msg}")
     threading.Thread(target=work, daemon=True).start()
@@ -1271,7 +1339,7 @@ def rescue_embed(eliminated, mission_no, mission_seconds=None):
     if eliminated:
         embed = {
             "title": f"{word} #{mission_no} - Player eliminated",
-            "color": 0x34D399,
+            "color": 0xA855F7,
             "description": f"The retry button showed up, so the stuck {low} is over: "
                            "the player was **successfully eliminated**.",
         }
@@ -1672,6 +1740,7 @@ def request_stop():
     if running():
         state["quit"] = True
         state["paused"] = False
+        ev.put(("stopping",))   # hide the mini bar now, not when the worker has finished
 
 
 def debug_trigger_rescue():
@@ -3172,6 +3241,7 @@ def macro_main():
                 except RetryFound as r:
                     mission_t0 = state["mission_t0"]
                     state["mission_t0"] = None     # the mission is over (no rescue needed)
+                    mission_len = time.time() - mission_t0 if mission_t0 else None
                     was_rescued, state["rescued"] = state["rescued"], False
                     cx, cy, score, tw, th = r.match
                     # cx, cy are 1080p-picture positions: back to real screen pixels
@@ -3206,7 +3276,7 @@ def macro_main():
                         if loot_on and not low:
                             record_loot(loot_found)
                     if not low and not fast:
-                        notify_mission_async(result, loot_found)   # Discord stats embed (if on)
+                        notify_mission_async(result, loot_found, mission_len)   # Discord stats embed (if on)
                     show(retry_title, "Clicking...")
                     log("Clicking retry")
                     save_click_debug(cx, cy, tw, th)
@@ -3224,7 +3294,7 @@ def macro_main():
                             if loot_on and not low:
                                 record_loot(loot_found)
                         if not low:
-                            notify_mission_async(result, loot_found)
+                            notify_mission_async(result, loot_found, mission_len)
                     if low:
                         if loot_on:
                             show("Checking loot", f"Low quality: looking for the loot for "
@@ -3235,7 +3305,7 @@ def macro_main():
                                 q, want_loot=True, want_result=False,
                                 scan_time=LOW_LOOT_SCAN_TIME)
                             record_loot(loot_found)
-                        notify_mission_async(result, loot_found)
+                        notify_mission_async(result, loot_found, mission_len)
                     # the loot scan above counts as part of the hands-off time
                     left = max(0.0, AFTER_CLICK_DELAY - (time.time() - clicked_at))
                     log(f"Hands off for {left:.0f}s more, then waiting for the next mission")
@@ -3323,6 +3393,17 @@ def book_icon(color_hex, px):
         r, g, b = (int(color_hex[i:i + 2], 16) for i in (1, 3, 5))
         img = np.zeros((px, px, 4), np.uint8)
         img[..., 0], img[..., 1], img[..., 2], img[..., 3] = b, g, r, mask
+        ok, buf = cv2.imencode(".png", img)
+        return tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
+    except Exception:
+        return None
+
+
+def emoji_icon(filename, px):
+    """A Discord emoji PNG from the image folder, px x px, as a tk.PhotoImage (None if missing)."""
+    try:
+        img = cv2.imdecode(np.fromfile(asset_path(filename), np.uint8), cv2.IMREAD_UNCHANGED)
+        img = cv2.resize(img, (px, px), interpolation=cv2.INTER_AREA)
         ok, buf = cv2.imencode(".png", img)
         return tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
     except Exception:
@@ -3746,6 +3827,7 @@ class App:
         self.pill_key = "idle"
         self.step_idx = -1
         self.geo_job = None
+        self.mini = None    # small stats bar shown instead of the window while the macro runs
 
         root.withdraw()     # stay hidden while building, so the window never flickers on open
         apply_theme(settings["theme"])
@@ -3825,8 +3907,11 @@ class App:
         for child in r.winfo_children():
             if child is not self.settings_win:      # the settings window is rebuilt by itself
                 child.destroy()
+        had_mini, self.mini = self.mini is not None, None   # (destroyed above with the rest)
         r.configure(bg=self.BG)
         self.build_ui()
+        if had_mini:
+            self.show_mini()
         self.now_title.configure(text=keep["title"])
         self.now_detail.configure(text=keep["detail"])
         for k, text in keep["stats"].items():
@@ -4023,6 +4108,8 @@ class App:
                 self.stat_captions[key].configure(text=ui_word(key).upper())
             self.loot_captions["scrolls"].configure(text=ui_word("scrolls").upper())
             self.stepper.set_count(len(step_names()))
+            if self.mini is not None:
+                self.mini_stepper.set_count(len(step_names()))
             self.set_step(-1 if self.step_idx >= len(step_names()) else self.step_idx)
             if self.last_loot:
                 self.show_loot(self.last_loot)
@@ -4145,6 +4232,7 @@ class App:
         self.pill_key = key
         text, bg, fg = self.PILLS[key]
         self.pill.update_pill(text, bg, fg)
+        self.set_mini_paused(key == "paused")
         if key == "idle":
             self.btn_start.update_tile(enabled=True, active=False)
             self.btn_pause.update_tile(label="Pause", enabled=False, active=False)
@@ -4161,6 +4249,8 @@ class App:
     def set_step(self, idx):
         self.step_idx = idx
         self.stepper.set_index(idx)
+        if self.mini is not None:
+            self.mini_stepper.set_index(idx)
         self.step_count.configure(
             text="" if idx < 0 else f"Step {idx + 1} of {len(step_names())}")
 
@@ -4229,7 +4319,11 @@ class App:
             self.mission_t0 = None
             self.mission_last = None
             self.set_pill("waiting")
+            self.show_mini()
+        elif kind == "stopping":
+            self.hide_mini()
         elif kind == "done":
+            self.hide_mini()
             self.run_t0 = None
             self.mission_t0 = None
             self.set_pill("idle")
@@ -4250,7 +4344,103 @@ class App:
                 text=fmt_time(time.time() - self.mission_t0))
         elif self.mission_last is not None:
             self.stat_labels["mission_time"].configure(text=fmt_time(self.mission_last))
+        if self.mini is not None:      # the mini bar mirrors the window's numbers
+            for key, lbl in self.mini_labels.items():
+                src = self.stat_labels.get(key) or self.loot_labels[key]
+                lbl.configure(text=src.cget("text"))
         self.root.after(100, self.pump)
+
+    # ----- mini stats bar (instead of the window while the macro runs) -----
+    MINI_ITEMS = (("missions", "Missions"), ("completed", "Completed"), ("failed", "Failed"),
+                  ("run_time", "Run time"), ("serums", "Serums"), ("scrolls", "Scrolls"),
+                  ("fragments", "Fragments"))
+    MINI_ICONS = {"serums": "emoji_serums.png", "scrolls": "emoji_scroll.png",
+                  "fragments": "emoji_fragments.png"}  # Discord emojis
+    MINI_RAID_ICONS = {"scrolls": "emoji_vessel.png"}     # Female Raid: vessels instead of scrolls
+
+    def show_mini(self):
+        """Hide the window and show a small always-on-top stats bar in the top-right corner.
+        It goes away (and the window comes back) when the macro stops."""
+        if self.mini is not None:
+            return
+        m = self.mini = tk.Toplevel(self.root, bg=self.CARD, highlightbackground=self.BORDER,
+                                    highlightthickness=self.CARD_BW)
+        m.overrideredirect(True)            # no title bar / taskbar button
+        m.attributes("-topmost", True)
+        self.mini_labels = {}
+        self.mini_imgs = []                 # keep references, or tkinter drops the images
+        px = max(14, round(16 * max(1.0, self.root.winfo_fpixels("1i") / 96)))
+        colors = {"completed": "#34d399", "failed": "#f87171"}   # same as the stats card
+        top = tk.Frame(m, bg=self.CARD)     # the stats row; the step bar goes below it
+        top.pack(fill="x")
+        # "paused" box at the left end, only packed while paused (see set_mini_paused)
+        pz_color = self.PILLS["paused"][2]
+        self.mini_pause = pz = tk.Frame(top, bg=self.CARD)
+        pbox = tk.Frame(pz, bg=self.CARD)
+        pbox.pack(side="left", padx=9, pady=(5, 6))
+        icon = tk.Canvas(pbox, width=px, height=px, bg=self.CARD, highlightthickness=0)
+        icon.pack()
+        for x in (0.18, 0.58):     # the two bars of the pause icon, like the Pause tile
+            rounded_rect(icon, px * x, px * 0.12, px * (x + 0.24), px * 0.88, 1.5,
+                         fill=pz_color, outline="")
+        tk.Label(pbox, text="PAUSED", font=(App.FONT, 6, "bold"), fg=pz_color,
+                 bg=self.CARD).pack()
+        tk.Frame(pz, width=1, bg=self.BORDER).pack(side="left", fill="y", pady=7)
+        for i, (key, caption) in enumerate(self.MINI_ITEMS):
+            if i:
+                tk.Frame(top, width=1, bg=self.BORDER).pack(side="left", fill="y", pady=7)
+            box = tk.Frame(top, bg=self.CARD)
+            box.pack(side="left", padx=9, pady=(5, 6))
+            row = tk.Frame(box, bg=self.CARD)
+            row.pack()
+            icons = dict(self.MINI_ICONS, **(self.MINI_RAID_ICONS
+                                             if settings["family"] == "Female Raid" else {}))
+            icon = emoji_icon(icons[key], px) if key in icons else None
+            if key in UI_WORDS:        # Missions / Scrolls -> Raids / Vessels, like the window
+                caption = ui_word(key)
+            if icon is not None:
+                self.mini_imgs.append(icon)
+                ic = tk.Label(row, image=icon, bg=self.CARD, bd=0)
+                ic.pack(side="left", padx=(0, 4))
+            val = tk.Label(row, text="0", font=(App.FONT, 11, "bold"),
+                           fg=colors.get(key, self.TEXT), bg=self.CARD)
+            val.pack(side="left")
+            cap = tk.Label(box, text=caption.upper(), font=(App.FONT, 6, "bold"),
+                           fg=self.SUB, bg=self.CARD)
+            cap.pack()
+            self.mini_labels[key] = val
+            if not i:
+                self.mini_first = box
+        # the mission step bar, same as the one in the window (kept in sync by set_step)
+        self.mini_stepper = Stepper(m, len(step_names()), self.CARD,
+                                    (self.STEP_DONE, self.ACCENT_SOFT, self.STEP_PENDING))
+        self.mini_stepper.configure(width=1)   # just fill the bar, don't widen it
+        self.mini_stepper.pack(fill="x", padx=10, pady=(0, 8))
+        self.mini_stepper.set_index(self.step_idx)
+        self.set_mini_paused(self.pill_key == "paused")   # also places the bar
+        self.root.withdraw()
+
+    def set_mini_paused(self, on):
+        """Show / hide the PAUSED box and keep the bar in the top-right corner of Roblox
+        (just under its title bar), or of the screen if Roblox isn't found."""
+        if self.mini is None:
+            return
+        if on:
+            self.mini_pause.pack(side="left", fill="y", before=self.mini_first)
+        else:
+            self.mini_pause.pack_forget()
+        m = self.mini
+        m.update_idletasks()
+        a = roblox_area() or {"left": 0, "top": 0, "width": m.winfo_screenwidth()}
+        m.geometry(f"+{a['left'] + a['width'] - m.winfo_reqwidth()}+{a['top']}")
+
+    def hide_mini(self):
+        """Remove the stats bar and bring the window back."""
+        if self.mini is None:
+            return
+        self.mini.destroy()
+        self.mini = None
+        self.root.deiconify()
 
     def on_update_result(self, manual, info, error):
         _update["busy"] = False
@@ -4947,9 +5137,10 @@ class SettingsWindow(tk.Toplevel):
         lbl.pack(side="left", padx=(8, 0))
         lbl.bind("<Button-1>", sw.flip)
         self.flat_button(row, "Send test message", self.test_webhook).pack(side="right")
+        self.hint(c, "By Hemo")
 
         c = self.card(page, "MESSAGES")
-        self.check(c, "Post my stats (embed) after every mission / raid", self.v_mission,
+        self.check(c, "Post my stats + a screenshot after every mission / raid", self.v_mission,
                    self.on_toggle)
         self.check(c, "Message me when the macro hits an error", self.v_error, self.on_toggle)
         self.check(c, "Mention me in error messages", self.v_mention, self.on_toggle)
@@ -5003,7 +5194,14 @@ class SettingsWindow(tk.Toplevel):
         self.say("Sending test message...")
 
         def work():
-            ok, msg = post_webhook("Test message from ymir - the webhook works.")
+            try:
+                png = cv2.imencode(".png", grab_roblox())[1].tobytes()
+                embed = dict(mission_embed(("completed",), set()),
+                             title="Test message  ·  the webhook works")
+                ok, msg = post_webhook("Test message from ymir - the webhook works.",
+                                       png=png, embed=embed)
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, f"Could not take the screenshot: {type(e).__name__}: {e}"
             ev.put(("settings_msg", "Test message sent" if ok else msg, not ok, ok))
         threading.Thread(target=work, daemon=True).start()
 
