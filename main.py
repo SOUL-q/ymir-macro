@@ -136,7 +136,7 @@ else:
     keyboard = _MacKeyboard()
 
 # ----------------------------- SETTINGS ---------------------------------
-VERSION = "v1.4.4"        # release version tag
+VERSION = "v1.4.5"        # release version tag
                           # (shown in the footer, next to "Always on top")
 
 # --- Update checker (footer > Updates) ---
@@ -328,6 +328,13 @@ UNIVERSAL_ABILITY4_SPAM_INTERVAL = 0.1  # seconds between those ability 4 presse
 # then ability 4 spammed for UNIVERSAL_ABILITY4_SPAM_TIME, then the shifting sequence goes on as usual (no buying time, no icon check)
 
 # --- Settings window ---
+MINI_POS_OPTIONS = ("Left", "Middle", "Right")      # where the mini stats bar sits on Roblox
+DEFAULT_MINI_POS = "Middle"
+MINI_POS_BADGES = {
+    "Left":   ("L", "#3b82f6", "#ffffff"),
+    "Middle": ("M", "#a855f7", "#ffffff"),
+    "Right":  ("R", "#14b8a6", "#ffffff"),
+}
 MOVE_SHIFTED_OPTIONS = ("Left", "Right", "Stand")   # "Move while shifted" (step 9)
 DEFAULT_MOVE_SHIFTED = "Right"
 MOVE_SHIFTED_BADGES = {
@@ -944,6 +951,9 @@ settings = {
                             # (None = not found yet). Tried first; updated when another size matches
     "config_section": CONFIG_SECTIONS[0],   # Edit configs: the part that was open last (kept between runs)
     "always_on_top": False, # footer switch "Always on top" (kept between runs)
+    "compact_ui": False,    # Settings > UI > "Compact mode": while the macro runs, hide the main
+                            # window and show the small stats bar instead (off = keep the window)
+    "mini_pos": DEFAULT_MINI_POS,   # Settings > UI: Left / Middle / Right edge of Roblox
     "fix_loot": False,      # Settings > Configs > Asset override > "Fix loot tracking" (Beta): look for
                             # the loot icons at many sizes, for UIs where the drops are resized
     "window": None,         # {"x", "y", "w", "h"} of the main window (None = never moved/resized)
@@ -1006,6 +1016,12 @@ def load_settings(saved):
         settings["config_section"] = saved["config_section"]
     if isinstance(saved.get("always_on_top"), bool):
         settings["always_on_top"] = saved["always_on_top"]
+    if saved.get("mini_pos") in MINI_POS_OPTIONS:
+        settings["mini_pos"] = saved["mini_pos"]
+    if isinstance(saved.get("compact_ui"), bool):
+        settings["compact_ui"] = saved["compact_ui"]
+    elif isinstance(saved.get("legacy_ui"), bool):       # the first name of this switch (inverted)
+        settings["compact_ui"] = not saved["legacy_ui"]
     if isinstance(saved.get("fix_loot"), bool):
         settings["fix_loot"] = saved["fix_loot"]
     rs = saved.get("retry_scale")
@@ -3399,14 +3415,21 @@ def book_icon(color_hex, px):
         return None
 
 
+_icon_warned = set()
+
+
 def emoji_icon(filename, px):
-    """A Discord emoji PNG from the image folder, px x px, as a tk.PhotoImage (None if missing)."""
+    """A Discord emoji PNG from the image folder, px x px, as a tk.PhotoImage (None if missing).
+    The mini bar and the main window's loot counters both use this, so they show the same pictures."""
     try:
         img = cv2.imdecode(np.fromfile(asset_path(filename), np.uint8), cv2.IMREAD_UNCHANGED)
         img = cv2.resize(img, (px, px), interpolation=cv2.INTER_AREA)
         ok, buf = cv2.imencode(".png", img)
         return tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
     except Exception:
+        if filename not in _icon_warned:        # tell once, so a missing picture is easy to find
+            _icon_warned.add(filename)
+            log(f"Icon not loaded: {filename} (looked in {asset_path(filename)})")
         return None
 
 
@@ -4037,14 +4060,30 @@ class App:
         c = self.card(pad=(10, 10))
         self.loot_labels = {}
         self.loot_captions = {}
+        self.loot_icon_labels = {}      # key -> the icon label (so Scrolls <-> Vessels can swap it)
+        # the Discord emoji pictures (image/emoji_*.png), same ones as the mini bar; a picture
+        # that is missing is just left out
+        px = max(18, round(20 * max(1.0, self.root.winfo_fpixels("1i") / 96)))
+        self.loot_imgs = {name: emoji_icon(f"emoji_{name}.png", px)
+                          for name in ("scroll", "vessel", "fragments", "serums")}
+        raid = settings["family"] == "Female Raid"
+        top_icons = {"scrolls": "vessel" if raid else "scroll", "fragments": "fragments",
+                     "serums": "serums"}
 
         def counter(parent, col, key, caption, color=None, size=15):
             parent.columnconfigure(col, weight=1, uniform=f"loot_{id(parent)}")
             box = tk.Frame(parent, bg=self.CARD)
             box.grid(row=0, column=col, sticky="ew")
-            val = tk.Label(box, text="0", font=(App.FONT, size, "bold"),
+            line = tk.Frame(box, bg=self.CARD)
+            line.pack()
+            img = self.loot_imgs.get(top_icons.get(key))
+            if img is not None:
+                ic = tk.Label(line, image=img, bg=self.CARD, bd=0)
+                ic.pack(side="left", padx=(0, 5))
+                self.loot_icon_labels[key] = ic
+            val = tk.Label(line, text="0", font=(App.FONT, size, "bold"),
                            fg=self.TEXT, bg=self.CARD)
-            val.pack()
+            val.pack(side="left")
             cap = tk.Frame(box, bg=self.CARD)
             cap.pack()
             if color:
@@ -4107,6 +4146,10 @@ class App:
             for key in ("missions", "mission_time"):
                 self.stat_captions[key].configure(text=ui_word(key).upper())
             self.loot_captions["scrolls"].configure(text=ui_word("scrolls").upper())
+            ic = self.loot_icon_labels.get("scrolls")
+            img = self.loot_imgs.get("vessel" if settings["family"] == "Female Raid" else "scroll")
+            if ic is not None and img is not None:
+                ic.configure(image=img)
             self.stepper.set_count(len(step_names()))
             if self.mini is not None:
                 self.mini_stepper.set_count(len(step_names()))
@@ -4361,7 +4404,7 @@ class App:
     def show_mini(self):
         """Hide the window and show a small always-on-top stats bar in the top-right corner.
         It goes away (and the window comes back) when the macro stops."""
-        if self.mini is not None:
+        if self.mini is not None or not settings.get("compact_ui", False):
             return
         m = self.mini = tk.Toplevel(self.root, bg=self.CARD, highlightbackground=self.BORDER,
                                     highlightthickness=self.CARD_BW)
@@ -4421,8 +4464,9 @@ class App:
         self.root.withdraw()
 
     def set_mini_paused(self, on):
-        """Show / hide the PAUSED box and keep the bar in the top-right corner of Roblox
-        (just under its title bar), or of the screen if Roblox isn't found."""
+        """Show / hide the PAUSED box and keep the bar at the top of Roblox (just under its
+        title bar), left / middle / right as picked in Settings > UI, or of the screen if Roblox
+        isn't found."""
         if self.mini is None:
             return
         if on:
@@ -4432,7 +4476,10 @@ class App:
         m = self.mini
         m.update_idletasks()
         a = roblox_area() or {"left": 0, "top": 0, "width": m.winfo_screenwidth()}
-        m.geometry(f"+{a['left'] + a['width'] - m.winfo_reqwidth()}+{a['top']}")
+        free = a["width"] - m.winfo_reqwidth()           # room left over beside the bar
+        pos = settings.get("mini_pos", DEFAULT_MINI_POS)
+        x = a["left"] + (0 if pos == "Left" else free if pos == "Right" else free // 2)
+        m.geometry(f"+{x}+{a['top']}")
 
     def hide_mini(self):
         """Remove the stats bar and bring the window back."""
@@ -4780,10 +4827,10 @@ class ThemeCard(tk.Canvas):
 
 
 class SettingsWindow(tk.Toplevel):
-    """Settings: Keybinds / Discord / Configs / Themes. Every change is saved right away
+    """Settings: Keybinds / Discord / Configs / UI. Every change is saved right away
     (into the same json as the stats)."""
     TABS = (("keys", "Keybinds"), ("discord", "Discord"), ("family", "Configs"),
-            ("themes", "Themes"))
+            ("themes", "UI"))
     UID_HELP = ("Discord > Settings > Advanced > Developer Mode on, then right-click "
                 "your name > Copy User ID.")
 
@@ -4814,7 +4861,8 @@ class SettingsWindow(tk.Toplevel):
         self.build_ui("keys")
         self.update_idletasks()
         x, y = app.root.winfo_x() + 40, app.root.winfo_y() + 40
-        self.geometry(f"460x{self.winfo_reqheight()}+{x}+{y}")
+        h = min(self.winfo_reqheight(), max(380, self.winfo_screenheight() - 120))
+        self.geometry(f"460x{h}+{x}+{max(0, min(y, self.winfo_screenheight() - h - 60))}")
         style_title_bar(self, App.BG)
         self.deiconify()
         self.lift()
@@ -4861,7 +4909,18 @@ class SettingsWindow(tk.Toplevel):
         self.build_family(self.pages["family"])
         self.build_themes(self.pages["themes"])
         self.update_idletasks()
-        self.canvas.configure(height=inner.winfo_reqheight())    # opens at the size the content needs
+        # opens just tall enough to show everything down to the Asset override "Open" button;
+        # the rest of the page (and every other page) is reached by scrolling
+        full = inner.winfo_reqheight()
+        try:
+            y, w = self.asset_open_btn.winfo_height(), self.asset_open_btn
+            while w is not inner and w is not None:
+                y += w.winfo_y()
+                w = w.master
+            shown = min(full, y + 12)
+        except (AttributeError, tk.TclError):
+            shown = full
+        self.canvas.configure(height=shown)
 
         # footer: the status line on the left, Changelog + GitHub on the right
         self.status = tk.Label(foot, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
@@ -4914,8 +4973,10 @@ class SettingsWindow(tk.Toplevel):
                 if wrap != self.wrap_w:
                     self.wrap_w = wrap
                     self.rewrap(inner)
-            self.canvas.configure(scrollregion=(0, 0, 1, inner.winfo_reqheight()))
-            if inner.winfo_reqheight() > self.canvas.winfo_height() > 1:
+            page = self.pages.get(getattr(self, "cur_tab", None))
+            need = page.winfo_reqheight() if page is not None else inner.winfo_reqheight()
+            self.canvas.configure(scrollregion=(0, 0, 1, need))
+            if need > self.canvas.winfo_height() > 1:
                 self.vscroll.grid()
             else:
                 self.vscroll.grid_remove()
@@ -4993,12 +5054,13 @@ class SettingsWindow(tk.Toplevel):
     def build_tab_bar(self):
         bar = tk.Frame(self, bg=App.BG)
         bar.pack(fill="x", padx=22, pady=(16, 10))
-        for key, text in self.TABS:
+        for i, (key, text) in enumerate(self.TABS):
+            bar.columnconfigure(i, weight=1, uniform="tabs")    # equal widths, fill the window
             cell = tk.Frame(bar, bg=App.BG, cursor="hand2")
-            cell.pack(side="left", padx=(0, 24))
+            cell.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0))
             lbl = tk.Label(cell, text=text, font=(App.FONT, 11, "bold"), fg=App.SUB,
                            bg=App.BG, cursor="hand2")
-            lbl.pack()
+            lbl.pack(fill="x")
             line = tk.Frame(cell, height=2, bg=App.BG)
             line.pack(fill="x", pady=(3, 0))
             for w in (cell, lbl):
@@ -5012,6 +5074,9 @@ class SettingsWindow(tk.Toplevel):
             lbl.configure(fg=App.TEXT if on else App.SUB)
             line.configure(bg=App.ACCENT if on else App.BG)
         self.pages[key].tkraise()
+        self.cur_tab = key
+        self.canvas.yview_moveto(0)          # every page starts at its top
+        self.on_size()                       # scroll extent / scrollbar follow this page
         self.say("")
 
     # ----- keybinds tab -----
@@ -5276,7 +5341,8 @@ class SettingsWindow(tk.Toplevel):
         # section 4: asset override
         a = self.card(page, "ASSET OVERRIDE",
                       "Detection not working? Replace the macro's pictures with your own screenshots.")
-        self.flat_button(a, "Open", self.open_asset_window).pack(anchor="w")
+        self.asset_open_btn = self.flat_button(a, "Open", self.open_asset_window)
+        self.asset_open_btn.pack(anchor="w")
         tk.Frame(a, height=10, bg=App.CARD).pack()
         self.v_fix_loot = tk.BooleanVar(value=bool(settings.get("fix_loot")))
         row = tk.Frame(a, bg=App.CARD)
@@ -5529,6 +5595,33 @@ class SettingsWindow(tk.Toplevel):
             card = ThemeCard(grid, name, name == settings["theme"], self.on_theme_pick,
                              App.CARD)
             card.grid(row=i // 2, column=i % 2, padx=4, pady=4)
+
+        c = self.card(page, "LAYOUT")
+        self.v_compact = tk.BooleanVar(value=bool(settings.get("compact_ui", False)))
+        self.check(c, "Compact mode", self.v_compact, self.on_compact_toggle)
+        self.hint(c, "On: while the macro runs, the window is replaced by a small stats bar "
+                     "over Roblox. Off: the main window stays open.")
+        c = self.card(page, "MINI BAR POSITION",
+                      "Where the small stats bar sits along the top of Roblox (when Compact mode is on).")
+        items = [(o, o, MINI_POS_BADGES[o], None) for o in MINI_POS_OPTIONS]
+        self.mini_pos_dd = ModernDropdown(c, items, settings.get("mini_pos", DEFAULT_MINI_POS),
+                                          self.on_mini_pos_pick)
+        self.mini_pos_dd.pack(fill="x")
+
+    def on_mini_pos_pick(self, key):
+        if key not in MINI_POS_OPTIONS:
+            return
+        settings["mini_pos"] = key
+        save_stats()
+        self.app.set_mini_paused(self.app.pill_key == "paused")   # move the bar right away
+
+    def on_compact_toggle(self):
+        settings["compact_ui"] = bool(self.v_compact.get())
+        save_stats()
+        if not settings["compact_ui"]:
+            self.app.hide_mini()                 # bar goes away, window comes back
+        elif running():
+            self.app.show_mini()
 
     def on_theme_pick(self, name):
         if name == settings["theme"]:
