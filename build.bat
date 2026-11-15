@@ -4,6 +4,10 @@ cd /d "%~dp0"
 
 echo ==== ymir build ====
 
+rem Set to --uac-admin if your macro must control windows running as admin.
+rem Leave empty for fewer antivirus flags.
+set ADMIN_FLAG=
+
 if not exist "main.py" (
     echo main.py not found next to build.bat
     pause
@@ -14,8 +18,17 @@ if not exist "image\" (
     pause
     exit /b 1
 )
+if not exist "version.txt" (
+    echo version.txt not found next to build.bat
+    pause
+    exit /b 1
+)
 
-echo Installing / updating requirements...
+echo Creating clean build environment...
+if exist ".buildenv" rmdir /s /q ".buildenv"
+python -m venv .buildenv
+call ".buildenv\Scripts\activate.bat"
+
 python -m pip install --upgrade pip
 python -m pip install pyinstaller mss opencv-python numpy pydirectinput keyboard
 if errorlevel 1 (
@@ -25,9 +38,10 @@ if errorlevel 1 (
 )
 
 echo Building...
-python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin ^
+python -m PyInstaller --noconfirm --clean --onefile --windowed --noupx %ADMIN_FLAG% ^
     --name ymir ^
     --icon "image\ymir.ico" ^
+    --version-file "version.txt" ^
     --add-data "image;image" ^
     --add-data "change.md;." ^
     --add-data "guides;guides" ^
