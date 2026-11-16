@@ -135,8 +135,25 @@ else:
     import pyautogui as pydirectinput       # same keyDown / keyUp / moveTo / moveRel / click calls
     keyboard = _MacKeyboard()
 
+if IS_WIN:
+    _orig_moveTo = pydirectinput.moveTo
+
+    def _moveTo(x=None, y=None, *args, **kwargs):
+        """pydirectinput only knows the PRIMARY monitor. A spot that is outside of it (a second
+        monitor) is reached with SetCursorPos; spots on the primary monitor behave exactly as before."""
+        try:
+            u = ctypes.windll.user32
+            pw, ph = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+            if x is not None and y is not None and not (0 <= x < pw and 0 <= y < ph):
+                u.SetCursorPos(int(x), int(y))
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        return _orig_moveTo(x, y, *args, **kwargs)
+    pydirectinput.moveTo = _moveTo
+
 # ----------------------------- SETTINGS ---------------------------------
-VERSION = "v1.4.5"        # release version tag
+VERSION = "v1.4.6"        # release version tag
                           # (shown in the footer, next to "Always on top")
 
 # --- Update checker (footer > Updates) ---
@@ -322,7 +339,7 @@ SHIFT_LOCK_FIX_HOLD = 0.06        # Movement > Fix shift lock at start: how long
 SHIFT_LOCK_FIX_SETTLE = 0.15      # ... and the pause after it, before anything else happens
 UNIVERSAL_DASH_HOLD = (0.065, 0.09)  # how long each Space press is held
 UNIVERSAL_DASH_PRESS_GAP = (0.05, 0.08)  # pause between two presses
-UNIVERSAL_ABILITY4_SPAM_TIME = 2.0      # Universal: spam ability 4 this long after looking down
+UNIVERSAL_ABILITY4_SPAM_TIME = 3.5      # Universal: spam ability 4 this long after looking down
 UNIVERSAL_ABILITY4_SPAM_INTERVAL = 0.1  # seconds between those ability 4 presses
 # Universal family: right after ability 3: ctrl, mouse dragged down (LOOK_DOWN_TIME), ctrl again (forces the player to look down),
 # then ability 4 spammed for UNIVERSAL_ABILITY4_SPAM_TIME, then the shifting sequence goes on as usual (no buying time, no icon check)
@@ -929,6 +946,9 @@ DEFAULT_WEBHOOK = {
     "graph_hours": 1,       # that interval, in hours
     "notify_mission": True, # post a stats embed after every finished mission
     "notify_error": True,   # message when the macro hits an error
+    "use_bot": False,       # True = send with a Discord bot (and obey its !commands) instead of the webhook
+    "bot_token": "",        # the bot's token
+    "channel_id": "",       # the channel the bot posts in and listens to
 }
 
 DEFAULT_FAILSAFE = {
@@ -936,6 +956,7 @@ DEFAULT_FAILSAFE = {
     "seconds": 0,
     "click_x": None,    # where the failsafe clicks (screen pixels). None = X centre, 80% down the Y axis;
     "click_y": None,    # a picked coordinate overrides the middle
+    "look_down": False, # before clicking: ctrl, mouse moved down, ctrl (off by default)
 }
 
 # the live settings (saved in STATS_FILE under "settings")
@@ -954,8 +975,9 @@ settings = {
     "compact_ui": False,    # Settings > UI > "Compact mode": while the macro runs, hide the main
                             # window and show the small stats bar instead (off = keep the window)
     "mini_pos": DEFAULT_MINI_POS,   # Settings > UI: Left / Middle / Right edge of Roblox
-    "fix_loot": False,      # Settings > Configs > Asset override > "Fix loot tracking" (Beta): look for
+    "fix_loot": False,      # Settings > Configs > Fix image detection > "Fix loot tracking" (Beta): look for
                             # the loot icons at many sizes, for UIs where the drops are resized
+    "monitor": 1,           # Settings > Keybinds > Monitor: 1 = first monitor, 2 = second, ...
     "window": None,         # {"x", "y", "w", "h"} of the main window (None = never moved/resized)
 }
 
@@ -964,7 +986,7 @@ def apply_settings():
     """Copy the saved keybinds into the key variables the macro uses."""
     global START_KEY, PAUSE_KEY, QUIT_KEY
     global KEY_ABILITY_1ST, KEY_ABILITY_2ND, KEY_ABILITY_3RD, KEY_ABILITY_LAST
-    global KEY_DASH, KEY_STRAFE, KEY_STRAFE_D, KEY_GRAB, BUY_TIME_MOVES
+    global KEY_DASH, KEY_STRAFE, KEY_STRAFE_D, KEY_GRAB, BUY_TIME_MOVES, MONITOR_INDEX
     kb = settings["keybinds"]
     START_KEY, PAUSE_KEY, QUIT_KEY = kb["start"], kb["pause"], kb["stop"]
     KEY_ABILITY_1ST, KEY_ABILITY_2ND = kb["ability2"], kb["ability3"]
@@ -972,6 +994,7 @@ def apply_settings():
     KEY_DASH, KEY_STRAFE, KEY_GRAB = kb["dash"], kb["strafe"], kb["grab"]
     KEY_STRAFE_D = kb["strafe_d"]
     BUY_TIME_MOVES = [KEY_STRAFE]
+    MONITOR_INDEX = max(1, int(settings["monitor"]))
 
 
 def load_settings(saved):
@@ -1012,6 +1035,8 @@ def load_settings(saved):
         cx, cy = _int(fs.get("click_x")), _int(fs.get("click_y"))
         if cx is not None and cy is not None and cx >= 0 and cy >= 0:
             settings["failsafe"]["click_x"], settings["failsafe"]["click_y"] = cx, cy
+        if isinstance(fs.get("look_down"), bool):
+            settings["failsafe"]["look_down"] = fs["look_down"]
     if saved.get("config_section") in CONFIG_SECTIONS:
         settings["config_section"] = saved["config_section"]
     if isinstance(saved.get("always_on_top"), bool):
@@ -1024,6 +1049,9 @@ def load_settings(saved):
         settings["compact_ui"] = not saved["legacy_ui"]
     if isinstance(saved.get("fix_loot"), bool):
         settings["fix_loot"] = saved["fix_loot"]
+    mon = saved.get("monitor")
+    if isinstance(mon, int) and not isinstance(mon, bool) and 1 <= mon <= 16:
+        settings["monitor"] = mon
     rs = saved.get("retry_scale")
     if isinstance(rs, (int, float)) and not isinstance(rs, bool) and 0.3 <= rs <= 3.0:
         settings["retry_scale"] = float(rs)
@@ -1053,6 +1081,34 @@ def mission_timeout():
     """Seconds a mission may last before the failsafe (stuck-mission rescue) triggers."""
     fs = settings["failsafe"]
     return float(max(MIN_FAILSAFE_SECONDS, fs["minutes"] * 60 + fs["seconds"]))
+
+
+def list_monitors():
+    """The real monitors as mss sees them (left / top / width / height), first monitor first."""
+    try:
+        with mss.mss() as sct:
+            return [dict(m) for m in sct.monitors[1:]]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def pick_monitor(monitors):
+    """`monitors` = an mss .monitors list (entry 0 = all screens together). The monitor chosen in
+    Settings > Keybinds > Monitor, or the first one when that monitor isn't connected any more."""
+    idx = MONITOR_INDEX if 1 <= MONITOR_INDEX < len(monitors) else 1
+    return monitors[idx] if idx < len(monitors) else monitors[0]
+
+
+def macro_monitor_rect(owner=None):
+    """(left, top, width, height) of the chosen monitor, in screen pixels."""
+    try:
+        with mss.mss() as sct:
+            m = pick_monitor(sct.monitors)
+            return m["left"], m["top"], m["width"], m["height"]
+    except Exception:  # noqa: BLE001
+        if owner is not None:
+            return 0, 0, owner.winfo_screenwidth(), owner.winfo_screenheight()
+        return 0, 0, 1920, 1080
 
 
 FAILSAFE_DEFAULT_Y = 0.80    # default failsafe click: middle of the X axis, this fraction down the Y axis
@@ -1144,9 +1200,23 @@ def to_game_key(name, keypad=False):
 
 
 # --------------------------- Discord webhook ----------------------------
+DISCORD_API = "https://discord.com/api/v10"
+
+
+def bot_ready():
+    """True when bot mode is on and the token / channel ID look usable."""
+    wh = settings["webhook"]
+    return bool(wh["use_bot"] and len(wh["bot_token"].strip()) >= 30
+                and wh["channel_id"].strip().isdigit())
+
+
 def webhook_url():
-    """The webhook URL if it looks valid, otherwise '' (= Discord is off)."""
-    url = settings["webhook"]["url"].strip()
+    """Where messages are sent: the bot's channel (bot mode) or the webhook URL. '' = Discord is off.
+    (The name is kept: every "is Discord on?" check in the macro uses it.)"""
+    wh = settings["webhook"]
+    if wh["use_bot"]:
+        return f"{DISCORD_API}/channels/{wh['channel_id'].strip()}/messages" if bot_ready() else ""
+    url = wh["url"].strip()
     return url if url.startswith("https://") and "/api/webhooks/" in url else ""
 
 
@@ -1160,6 +1230,8 @@ def post_webhook(text, png=None, ping=True, title="ymir", embed=None):
     """Send one message (optionally with a PNG picture). Blocks; returns (ok, message)."""
     url = webhook_url()
     if not url:
+        if settings["webhook"]["use_bot"]:
+            return False, "The bot token or the channel ID is missing / not valid"
         return False, "No valid webhook URL (it starts with https://discord.com/api/webhooks/)"
     uid = mention_id() if ping else ""
     payload = {"content": f"<@{uid}> {text}" if uid else text,
@@ -1186,11 +1258,18 @@ def post_webhook(text, png=None, ping=True, title="ymir", embed=None):
         ])
         headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
     headers["User-Agent"] = "ymir-macro/1.0"   # Discord rejects the default python user agent
+    if settings["webhook"]["use_bot"]:
+        headers["Authorization"] = "Bot " + settings["webhook"]["bot_token"].strip()
     try:
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT):
             return True, "Sent"
     except urllib.error.HTTPError as e:
+        if settings["webhook"]["use_bot"] and e.code in (401, 403, 404):
+            return False, {401: "Discord rejected the bot token (401)",
+                           403: "The bot can't write in that channel (403): give it View Channel, "
+                                "Send Messages and Attach Files",
+                           404: "Channel not found (404): check the channel ID"}[e.code]
         return False, f"Discord answered {e.code} {e.reason}"
     except (urllib.error.URLError, OSError, ValueError) as e:
         return False, f"Could not reach Discord: {e}"
@@ -1206,6 +1285,171 @@ def notify_async(text):
         if not ok:
             log(f"Discord: {msg}")
     threading.Thread(target=work, daemon=True).start()
+
+
+# ------------------------- Discord bot: !commands -------------------------
+# The bot reads the channel with plain HTTPS requests (no extra library): every BOT_POLL_SECONDS it
+# asks for the messages that are newer than the last one it has seen. Needs "Message Content Intent"
+# turned on for the bot in the Discord developer portal. Only the user IDs typed in Settings may use it.
+BOT_PREFIX = "!"
+BOT_POLL_SECONDS = 2.0
+BOT_COMMANDS_TEXT = "!start  !pause  !resume  !stop  !screenshot  !stats  !status  !help"
+_bot = {"stop": None, "sig": None}
+
+
+def bot_allowed_ids():
+    """The Discord user IDs that may give commands (the User ID box; several separated by commas)."""
+    raw = settings["webhook"]["user_id"]
+    return {p for p in re.split(r"[,\s]+", raw.strip()) if p.isdigit()}
+
+
+def _bot_api_get(path, token):
+    req = urllib.request.Request(DISCORD_API + path, method="GET", headers={
+        "Authorization": "Bot " + token, "User-Agent": "ymir-macro/1.0"})
+    with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT) as r:
+        return json.loads(r.read().decode("utf-8") or "[]")
+
+
+def _bot_say(text, png=None, title="ymir"):
+    ok, msg = post_webhook(text, png=png, ping=False, title=title)
+    if not ok:
+        log(f"Discord bot: {msg}")
+
+
+def _bot_status_text():
+    st, res, _loot = counters()
+    if not running():
+        phase = "Not running"
+    elif state["quit"]:
+        phase = "Stopping"
+    elif state["paused"]:
+        phase = "Paused"
+    else:
+        phase = str(state["phase_status"]).capitalize()
+    return (f"{phase}  -  missions: {st['missions']}, completed: {res['completed']}, "
+            f"failed: {res['failed']}")
+
+
+def _bot_run(cmd):
+    """Run one command (in its own thread, so a slow screenshot never blocks the listener)."""
+    try:
+        if cmd == "start":
+            if running() and not state["quit"]:
+                request_start()
+                _bot_say("The macro is already running. " + _bot_status_text())
+            else:
+                request_start()
+                _bot_say("Starting the macro...")
+        elif cmd == "pause":
+            if not running():
+                _bot_say("The macro isn't running.")
+            else:
+                toggle_pause()
+                _bot_say("Paused." if state["paused"] else "Resumed.")
+        elif cmd == "resume":
+            if running() and state["paused"]:
+                toggle_pause()
+                _bot_say("Resumed.")
+            else:
+                _bot_say("The macro isn't paused.")
+        elif cmd == "stop":
+            if running():
+                request_stop()
+                _bot_say("Stopping the macro...")
+            else:
+                _bot_say("The macro isn't running.")
+        elif cmd in ("screenshot", "ss", "screen"):
+            png = cv2.imencode(".png", grab_roblox())[1].tobytes()
+            _bot_say("", png=png, title="Screenshot")
+        elif cmd in ("stats", "graph"):
+            ok, msg = send_stats_graph("Stats", partial=True)
+            if not ok:
+                _bot_say(f"Could not send the stats: {msg}")
+        elif cmd == "status":
+            _bot_say(_bot_status_text())
+        elif cmd in ("help", "commands"):
+            _bot_say("Commands: " + BOT_COMMANDS_TEXT)
+    except Exception as e:  # noqa: BLE001
+        log(f"Discord bot: command '{cmd}' failed: {type(e).__name__}: {e}")
+
+
+def _bot_handle(msg, warned):
+    author = msg.get("author") or {}
+    if author.get("bot"):
+        return
+    text = (msg.get("content") or "").strip()
+    if not text:
+        if not warned.get("empty") and not msg.get("attachments") and not msg.get("embeds"):
+            warned["empty"] = True
+            log("Discord bot: the messages arrive empty - turn on 'Message Content Intent' "
+                "for the bot in the Discord developer portal")
+        return
+    if not text.startswith(BOT_PREFIX):
+        return
+    parts = text[len(BOT_PREFIX):].split()
+    if not parts:
+        return
+    cmd = parts[0].lower()
+    allowed = bot_allowed_ids()
+    if str(author.get("id")) not in allowed:
+        if not allowed and not warned.get("noid"):
+            warned["noid"] = True
+            _bot_say("Commands are off: type your Discord user ID in ymir > Settings > Discord first.")
+        return
+    threading.Thread(target=_bot_run, args=(cmd,), daemon=True).start()
+
+
+def _bot_loop(stop, token, channel):
+    last, warned, down = None, {}, False
+    while not stop.is_set():
+        wait_s = BOT_POLL_SECONDS
+        try:
+            if last is None:     # first look: remember the newest message, don't run old commands
+                first = _bot_api_get(f"/channels/{channel}/messages?limit=1", token)
+                last = max((int(m["id"]) for m in first), default=0)
+                log(f"Discord bot: listening for commands ({BOT_COMMANDS_TEXT})")
+            else:
+                msgs = _bot_api_get(f"/channels/{channel}/messages?after={last}&limit=20", token)
+                for m in sorted(msgs, key=lambda m: int(m["id"])):
+                    last = max(last, int(m["id"]))
+                    _bot_handle(m, warned)
+            down = False
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 404):
+                why = {401: "the token was rejected (401)",
+                       403: "the bot can't read that channel (403): give it View Channel + Read Message History",
+                       404: "channel not found (404)"}[e.code]
+                log(f"Discord bot: {why} - check Settings > Discord")
+                return
+            if e.code == 429:
+                try:
+                    wait_s = min(30.0, float(json.loads(e.read().decode("utf-8")).get("retry_after", 5)))
+                except Exception:  # noqa: BLE001
+                    wait_s = 5.0
+            elif not down:
+                down = True
+                log(f"Discord bot: Discord answered {e.code} {e.reason}")
+        except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as e:
+            if not down:
+                down = True
+                log(f"Discord bot: could not reach Discord ({e})")
+        stop.wait(wait_s)
+
+
+def bot_restart():
+    """Start / stop / restart the command listener so it matches the Discord settings."""
+    wh = settings["webhook"]
+    sig = (bool(wh["use_bot"]), wh["bot_token"].strip(), wh["channel_id"].strip())
+    if sig == _bot["sig"]:
+        return
+    _bot["sig"] = sig
+    if _bot["stop"] is not None:
+        _bot["stop"].set()
+        _bot["stop"] = None
+    if bot_ready():
+        stop = threading.Event()
+        _bot["stop"] = stop
+        threading.Thread(target=_bot_loop, args=(stop, sig[1], sig[2]), daemon=True).start()
 
 
 def loot_parts(found):
@@ -1320,7 +1564,7 @@ def grab_roblox():
     monitor if Roblox isn't open or is minimized. At most 1080 tall (Discord upload limit).
     Uses its own mss instance, so it works from any thread and when the macro isn't running."""
     with mss.mss() as sct:
-        area = roblox_area() or sct.monitors[MONITOR_INDEX]
+        area = roblox_area() or pick_monitor(sct.monitors)
         shot = cv2.cvtColor(np.array(sct.grab(area)), cv2.COLOR_BGRA2BGR)
     if shot.shape[0] > 1080:
         f = 1080 / shot.shape[0]
@@ -1987,7 +2231,7 @@ def _reinit_mss():
         new_sct = None
         try:
             new_sct = mss.mss()
-            mon = new_sct.monitors[MONITOR_INDEX]
+            mon = pick_monitor(new_sct.monitors)
             # Quick sanity-grab to confirm the monitor is really back.
             test = np.array(new_sct.grab(mon))
             if test.max() == 0:
@@ -2311,14 +2555,16 @@ def rescue_clicks(debug=False, reason=None):
         notify_rescue_async(False, counters()[0]["missions"])  # Discord: stuck, trying to eliminate
     cx, cy = failsafe_click_point(*failsafe_default_point())
     where = "the picked spot" if (cx, cy) != failsafe_default_point() else "bottom-centre (50% X, 80% Y)"
+    look = bool(settings["failsafe"]["look_down"])      # Settings > Configs > Failsafe > Look down
+    ground = "looking at the ground, " if look else ""
     if reason:      # raid failsafe
-        log(f"Raid failsafe ({reason}) - ejecting, looking at the ground, "
+        log(f"Raid failsafe ({reason}) - ejecting, {ground}"
             f"then clicking {where} ({cx}, {cy}) until retry shows up")
-        show("Stuck raid", f"Ejecting, looking at the ground, then clicking {where}")
+        show("Stuck raid", f"Ejecting, {ground}then clicking {where}")
     else:
-        log(f"Mission is taking longer than {mission_timeout():g}s - ejecting, looking at the ground, "
+        log(f"Mission is taking longer than {mission_timeout():g}s - ejecting, {ground}"
             f"then clicking {where} ({cx}, {cy}) until retry shows up")
-        show("Stuck mission", f"Ejecting, looking at the ground, then clicking {where}")
+        show("Stuck mission", f"Ejecting, {ground}then clicking {where}")
 
     def click_phase():
         """Click every RESCUE_CLICK_DELAY seconds until retry shows up."""
@@ -2347,9 +2593,11 @@ def rescue_clicks(debug=False, reason=None):
             remaining = wait_end - time.time()
             if remaining <= 0:
                 break
-            show("Stuck mission", f"Waiting {remaining:.0f}s before looking down")
+            show("Stuck mission", f"Waiting {remaining:.0f}s before "
+                                  f"{'looking down' if look else 'clicking'}")
             wait(min(0.5, remaining))
-        look_down(lambda: tick(scan_retry=False))
+        if look:        # ctrl, mouse down, ctrl - off by default (on some setups the camera goes UP)
+            look_down(lambda: tick(scan_retry=False))
         click_phase()
     finally:
         state["rescuing"] = False
@@ -3161,7 +3409,7 @@ def _screen_scale():
         return FORCE_SCALE
     try:
         with mss.mss() as tmp:
-            return tmp.monitors[MONITOR_INDEX]["height"] / BASE_HEIGHT
+            return pick_monitor(tmp.monitors)["height"] / BASE_HEIGHT
     except Exception:  # noqa: BLE001
         return 1.0
 
@@ -3201,7 +3449,7 @@ def macro_main():
             except FileNotFoundError:
                 if settings["family"] == "Female Raid":
                     log(f"Female Raid: {filename} not found - add it in Settings > Configs > "
-                        "Asset override (the raid can't work without it)")
+                        "Fix image detection (the raid can't work without it)")
         _grab_template = None
         if GRAB_ENABLED:
             try:
@@ -3237,7 +3485,7 @@ def macro_main():
         # Initialise mss manually so _reinit_mss() can replace it while running.
         try:
             _sct = mss.mss()
-            _monitor = _sct.monitors[MONITOR_INDEX]
+            _monitor = pick_monitor(_sct.monitors)
             _scale = FORCE_SCALE if FORCE_SCALE else _monitor["height"] / BASE_HEIGHT
             if abs(_scale - 1.0) > 0.01:
                 log(f"Screen is {_monitor['width']}x{_monitor['height']}: scaling the picture "
@@ -3360,6 +3608,7 @@ def fmt_time(sec):
 
 GITHUB_URL = "https://github.com/SOUL-q"
 DISCORD_URL = "https://discord.gg/dFfFXEtRr9"     # Settings footer > Discord (invite link)
+PATREON_URL = "https://www.patreon.com/"          # Settings footer > Patreon  <-- put your Patreon page here
 # 64x64 alpha mask of the GitHub mark; it is tinted + resized at runtime (any theme colour, any DPI)
 GITHUB_MASK_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAAAAACPAi4CAAADt0lEQVR42pVXW2yMQRT+dnbpUvRCU3Vp1a0Xl7RItEE9IAgSkVQkLiVUCNEiooQEaUKppCX60gfx5E5F4vZC0jTufRGqoi5NpFRbLVva0j0edv+d88/+u//seZoz53zfP//MnMs4EEJScrPTUhNj3OjpbP3QWP+kGRGIyDvTRIq8r5zn0IQPL/lIlvKhZLgOvNxDIcVzMt4G7ir+QWGlY5czHH7Kc7KVpxmh8Vt+k4Z0bwq1/CrSlLOWvzHoNmnLLbcF/gFFIPeDGFy3KSKpUf+iiiKUSmX/KWLZwPGZgfNbNmPthZ+hML8vFWRndRu3Mo1tQOD+vAaAocUtVvAfh+MB4KahPxYA4AKAnbMMqocA8KuiumRfFLoamr62ERCblJo5At7qQ20AgEcr/b45288Z8SPv/3aDKaMwjUdv8rq5xnBBwLndiKxTcpmr7MN1mvQ+7l+AJyKCKdL7ZxwggK3R0ppgT5Aoh0O3AAKikFmn2xNwl60OAHn8qF7ZE1zj/rkAzjDdu1xjBd0McBoAz79VOkm3iAHeAuOY2qWTdeFqZJDRYjYzXWjXIfjHAzFXzGDaRb3CcaVfjrNFulQ8z/QI2thZpYsUqTT0a9au13I4ToyUyjfd2tkihyNFjFT6dAmYY4yIkspAXQLmOEiw+VhdAuZIolcqSboEo+WwR3SypiRKk2CyHHYKtvWuLM0OZDw7EPGZWRbqESxg2fKTaGCW1XoE+WzcgDU8P8zTwSf3EU+iKZygVqcRO88Ro4D3XN9pj1/iZf5vAFRygt5FdvipHdy/HMB8c/3MD4+f02pyzwEgzG2ltzpMXosu/WtyfusAgANERNR45FitPzOWTbSGjzr4VSnYe1hpuyWAxcb6XpatTBUm8NilR+v+qQW/y58LThIR0b1kIKNdWutYZDhuWDYcpcbd9m3slxRgRcDYN5kvIMGqA/4eCOtd/ibWxW7JZfP/l1sQbAtYnU99M7sB9x2/db2ZIC8YX8d2Kd1X7zqGAc6iZiLyXFWyS2xw62/6x42+ySIAcEyamTEg6Ax7VQJlib4a3RK6wehW8BWK3VlDRETPQuZF5SVwI6hhd9/zdV6HJgAABquB/ceEv2uRPt1GB/m9/kX9F+9gxdzD8dct06+zgvtEh9nEilDvpg2s4RuiljP55CkIk/DrAm7DFFMgjp+khX2zbmvz+6l1zh+K7TucdnWvtIuIiNS00k9E9OtEnEbWjdn7jqhZ/dAboqb9cZq1z5G7eYw6l7R5vu7jOzL5D54ffEhC1T+eAAAAAElFTkSuQmCC"
@@ -4909,7 +5158,7 @@ class SettingsWindow(tk.Toplevel):
         self.build_family(self.pages["family"])
         self.build_themes(self.pages["themes"])
         self.update_idletasks()
-        # opens just tall enough to show everything down to the Asset override "Open" button;
+        # opens just tall enough to show everything down to the Fix image detection "Open" button;
         # the rest of the page (and every other page) is reached by scrolling
         full = inner.winfo_reqheight()
         try:
@@ -4924,11 +5173,17 @@ class SettingsWindow(tk.Toplevel):
 
         # footer: the status line on the left, Changelog + GitHub on the right
         self.status = tk.Label(foot, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
-                               anchor="w", wraplength=210, justify="left")
+                               anchor="w", wraplength=170, justify="left")
         self.status.pack(side="left", fill="x", expand=True)
         links = tk.Frame(foot, bg=App.BG)
         links.pack(side="right")
         px = max(14, round(16 * max(1.0, self.winfo_fpixels("1i") / 96)))
+        pat = tk.Label(links, text="\u2665 Patreon", font=(App.FONT, 9, "bold"), fg="#ff7a66",
+                       bg=App.BG, cursor="hand2")
+        pat.pack(side="left", padx=(0, 16))
+        pat.bind("<Button-1>", lambda _e: webbrowser.open(PATREON_URL))
+        pat.bind("<Enter>", lambda _e: pat.configure(fg="#ffb3a6"))
+        pat.bind("<Leave>", lambda _e: pat.configure(fg="#ff7a66"))
         self.dc_dim = tinted_icon(App.SUB, px, DISCORD_MASK_B64)
         self.dc_hi = tinted_icon(App.TEXT, px, DISCORD_MASK_B64)
         if self.dc_dim is not None and self.dc_hi is not None:
@@ -5009,16 +5264,19 @@ class SettingsWindow(tk.Toplevel):
     def setup_styles(self):
         pass    # nothing to style: the dropdown and theme cards are custom widgets
 
-    def card(self, parent, title, note=None):
+    def card(self, parent, title, note=None, hot=False):
+        """hot=True: a brighter, bigger title and note (for a card that must not be overlooked)."""
         outer = tk.Frame(parent, bg=App.CARD, highlightbackground=App.BORDER,
                          highlightthickness=App.CARD_BW)
         outer.pack(fill="x", pady=6)
         inner = tk.Frame(outer, bg=App.CARD)
         inner.pack(fill="x", padx=16, pady=14)
-        tk.Label(inner, text=title, font=(App.FONT, 8, "bold"), fg=App.SUB, bg=App.CARD,
+        tk.Label(inner, text=title, font=(App.FONT, 10 if hot else 8, "bold"),
+                 fg=App.TEXT if hot else App.SUB, bg=App.CARD,
                  anchor="w").pack(fill="x")
         if note:
-            tk.Label(inner, text=note, font=(App.FONT, 9), fg=App.SUB, bg=App.CARD,
+            tk.Label(inner, text=note, font=(App.FONT, 9), fg=App.TEXT if hot else App.SUB,
+                     bg=App.CARD,
                      anchor="w", justify="left",
                      wraplength=self.wrap_w).pack(fill="x", pady=(2, 0))
         tk.Frame(inner, height=8, bg=App.CARD).pack()
@@ -5094,6 +5352,39 @@ class SettingsWindow(tk.Toplevel):
         reset.bind("<Button-1>", lambda _e: self.reset_keybinds())
         reset.bind("<Enter>", lambda _e: reset.configure(fg=App.TEXT))
         reset.bind("<Leave>", lambda _e: reset.configure(fg=App.SUB))
+        self.build_monitor_card(page)
+
+    def build_monitor_card(self, page):
+        """More than one screen: pick the monitor the macro looks at and clicks on."""
+        mons = list_monitors()
+        c = self.card(page, "MONITOR",
+                      "Using more than one screen? Pick the monitor Roblox is on - the macro "
+                      "only looks at and clicks on that one.")
+        if not mons:
+            self.hint(c, "Could not read your monitors.", "#f87171")
+            return
+        items = []
+        for i, m in enumerate(mons, 1):
+            label = f"Monitor {i}  \u00b7  {m['width']}\u00d7{m['height']}"
+            if m["left"] == 0 and m["top"] == 0:
+                label += "  \u00b7  main"
+            items.append((i, label, (str(i), "#10223d", "#60a5fa"), None))
+        cur = settings["monitor"] if settings["monitor"] <= len(mons) else 1
+        self.monitor_dd = ModernDropdown(c, items, cur, self.on_monitor_pick)
+        self.monitor_dd.pack(fill="x")
+        self.hint(c, "Change it before pressing Start. After switching monitors, pick the "
+                     "failsafe spot again (Configs > Failsafe).")
+
+    def on_monitor_pick(self, key):
+        if running():
+            self.say("Stop the macro before changing the monitor.", error=True)
+            self.monitor_dd.value = min(settings["monitor"], len(self.monitor_dd.order))
+            self.monitor_dd.render_trigger()
+            return
+        settings["monitor"] = int(key)
+        apply_settings()
+        save_stats()
+        self.say(f"Monitor {key} selected", good=True)
 
     def key_row(self, parent, bind_id, label):
         row = tk.Frame(parent, bg=App.CARD)
@@ -5186,8 +5477,18 @@ class SettingsWindow(tk.Toplevel):
         self.v_hours = tk.StringVar(value=str(wh["graph_hours"]))
         self.v_mission = tk.BooleanVar(value=wh["notify_mission"])
         self.v_error = tk.BooleanVar(value=wh["notify_error"])
+        self.v_bot = tk.BooleanVar(value=wh["use_bot"])
+        self.v_token = tk.StringVar(value=wh["bot_token"])
+        self.v_channel = tk.StringVar(value=wh["channel_id"])
+        self.v_show_token = tk.BooleanVar(value=False)
+
+        c = self.card(page, "CONNECTION",
+                      "Send the Discord messages with a webhook, or with a bot - a bot can also be "
+                      "controlled from Discord with commands like !start, !pause and !stop.")
+        self.check(c, "Use a bot instead of a webhook", self.v_bot, self.on_bot_toggle)
 
         c = self.card(page, "WEBHOOK", "Optional. Leave the URL empty to keep Discord off.")
+        self.wh_outer = c.master
         self.url_entry = self.entry(c, self.v_url, show="\u2022")
         self.hint_url = self.hint(c, "", "#f87171")
         row = tk.Frame(c, bg=App.CARD)
@@ -5204,7 +5505,36 @@ class SettingsWindow(tk.Toplevel):
         self.flat_button(row, "Send test message", self.test_webhook).pack(side="right")
         self.hint(c, "By Hemo")
 
+        c = self.card(page, "BOT", "Your bot posts the messages and listens for commands in one channel.")
+        self.bot_outer = c.master
+        for label, var, secret in (("Bot token", self.v_token, True),
+                                   ("Channel ID", self.v_channel, False),
+                                   ("Your user ID  (only you can use the commands)", self.v_uid, False)):
+            tk.Label(c, text=label, font=(App.FONT, 9), fg=App.SUB, bg=App.CARD,
+                     anchor="w").pack(fill="x", pady=(8, 2))
+            e = self.entry(c, var, show="\u2022" if secret else None)
+            if secret:
+                self.token_entry = e
+        self.hint_bot = self.hint(c, "", "#f87171")
+        row = tk.Frame(c, bg=App.CARD)
+        row.pack(fill="x", pady=(6, 0))
+        show = tk.Frame(row, bg=App.CARD)
+        show.pack(side="left")
+        sw = ToggleSwitch(show, self.v_show_token, self.toggle_show_token, parent_bg=App.CARD)
+        sw.pack(side="left")
+        lbl = tk.Label(show, text="Show token", font=(App.FONT, 9), fg=App.SUB, bg=App.CARD,
+                       cursor="hand2")
+        lbl.pack(side="left", padx=(8, 0))
+        lbl.bind("<Button-1>", sw.flip)
+        self.flat_button(row, "Send test message", self.test_webhook).pack(side="right")
+        self.hint(c, "Commands:  " + BOT_COMMANDS_TEXT + "\n"
+                     "Setup: discord.com/developers > New Application > Bot. Turn on Message Content "
+                     "Intent, copy the token, then invite the bot to your server with View Channel, "
+                     "Send Messages, Attach Files and Read Message History. Channel ID: Developer "
+                     "Mode on, right-click the channel > Copy Channel ID.")
+
         c = self.card(page, "MESSAGES")
+        self.msgs_outer = c.master
         self.check(c, "Post my stats + a screenshot after every mission / raid", self.v_mission,
                    self.on_toggle)
         self.check(c, "Message me when the macro hits an error", self.v_error, self.on_toggle)
@@ -5237,12 +5567,29 @@ class SettingsWindow(tk.Toplevel):
         self.flat_button(row, "Send test graph", self.test_graph).pack(side="right")
         self.hint(c, "Sent while the macro is running. It never pings you.")
 
-        for var in (self.v_url, self.v_uid, self.v_hours):
+        for var in (self.v_url, self.v_uid, self.v_hours, self.v_token, self.v_channel):
             var.trace_add("write", lambda *_: self.save_soon())
         self.update_dependents()
+        self.show_bot_cards(redraw=False)
 
     def toggle_show(self):
         self.url_entry.configure(show="" if self.v_show.get() else "\u2022")
+
+    def toggle_show_token(self):
+        self.token_entry.configure(show="" if self.v_show_token.get() else "\u2022")
+
+    def show_bot_cards(self, redraw=True):
+        """Bot switch on: the BOT card replaces the WEBHOOK card."""
+        on = bool(self.v_bot.get())
+        self.wh_outer.pack_forget()
+        self.bot_outer.pack_forget()
+        (self.bot_outer if on else self.wh_outer).pack(fill="x", pady=6, before=self.msgs_outer)
+        if redraw:
+            self.on_size()
+
+    def on_bot_toggle(self):
+        self.show_bot_cards()
+        self.commit()
 
     def update_dependents(self):
         self.uid_entry.configure(state="normal" if self.v_mention.get() else "disabled")
@@ -5254,7 +5601,8 @@ class SettingsWindow(tk.Toplevel):
     def test_webhook(self):
         self.commit()
         if not webhook_url():
-            self.say("Paste a valid webhook URL first.", error=True)
+            self.say("Fill in the bot token and the channel ID first." if self.v_bot.get()
+                     else "Paste a valid webhook URL first.", error=True)
             return
         self.say("Sending test message...")
 
@@ -5273,7 +5621,8 @@ class SettingsWindow(tk.Toplevel):
     def test_graph(self):
         self.commit()
         if not webhook_url():
-            self.say("Paste a valid webhook URL first.", error=True)
+            self.say("Fill in the bot token and the channel ID first." if self.v_bot.get()
+                     else "Paste a valid webhook URL first.", error=True)
             return
         self.say("Building the graph...")
 
@@ -5322,6 +5671,7 @@ class SettingsWindow(tk.Toplevel):
         self.v_fs_sec = tk.StringVar(value=str(fs["seconds"]))
         self.v_fs_x = tk.StringVar(value="" if fs["click_x"] is None else str(fs["click_x"]))
         self.v_fs_y = tk.StringVar(value="" if fs["click_y"] is None else str(fs["click_y"]))
+        self.v_fs_look = tk.BooleanVar(value=bool(fs["look_down"]))
         for var in (self.v_fs_min, self.v_fs_sec, self.v_fs_x, self.v_fs_y):
             var.trace_add("write", lambda *_: self.save_soon())
 
@@ -5338,9 +5688,10 @@ class SettingsWindow(tk.Toplevel):
         self.fs_slot.pack(fill="x")
         self.build_fs_slot()
 
-        # section 4: asset override
-        a = self.card(page, "ASSET OVERRIDE",
-                      "Detection not working? Replace the macro's pictures with your own screenshots.")
+        # section 4: fix image detection (replace the macro's pictures with your own)
+        a = self.card(page, "FIX IMAGE DETECTION",
+                      "Detection not working? Replace the macro's pictures with your own screenshots.",
+                      hot=True)
         self.asset_open_btn = self.flat_button(a, "Open", self.open_asset_window)
         self.asset_open_btn.pack(anchor="w")
         tk.Frame(a, height=10, bg=App.CARD).pack()
@@ -5357,7 +5708,7 @@ class SettingsWindow(tk.Toplevel):
                  bg=ModernDropdown.BETA_BG, padx=6, pady=1).pack(side="left", padx=(8, 0))
         self.hint(a, "Some UIs let you resize the loot drops, so the loot pictures no longer match. "
                      "When on, every loot icon is looked for at many sizes. Costs a little extra time "
-                     "when the mission ends. Off by default.")
+                     "when the mission ends. Off by default.", App.TEXT)
 
     def on_fix_loot(self):
         settings["fix_loot"] = bool(self.v_fix_loot.get())
@@ -5375,7 +5726,7 @@ class SettingsWindow(tk.Toplevel):
     def build_failsafe_card(self, parent):
         f = self.card(parent, "FAILSAFE",
                       "If a mission lasts longer than the time below, the macro spams ability 2, "
-                      "waits 15s, looks down and clicks until the retry button shows up.")
+                      "waits 15s and clicks until the retry button shows up.")
 
         def spin(parent, var, hi, unit):
             sp = tk.Spinbox(parent, from_=0, to=hi, width=4, textvariable=var,
@@ -5418,7 +5769,19 @@ class SettingsWindow(tk.Toplevel):
         reset.bind("<Enter>", lambda _e: reset.configure(fg=App.TEXT))
         reset.bind("<Leave>", lambda _e: reset.configure(fg=App.SUB))
         self.hint(f, "Where the failsafe clicks. Empty = middle of the X axis, 80% down the Y axis; "
-                     "a picked coordinate overrides it.")
+                     "a picked coordinate overrides it. Tip: pick a spot near the HP bar.")
+
+        row = tk.Frame(f, bg=App.CARD)
+        row.pack(fill="x", pady=(14, 2))
+        sw = ToggleSwitch(row, self.v_fs_look, self.commit, parent_bg=App.CARD)
+        sw.pack(side="right")
+        lbl = tk.Label(row, text="Look down", font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
+                       anchor="w", cursor="hand2")
+        lbl.pack(side="left")
+        lbl.bind("<Button-1>", sw.flip)
+        self.hint(f, "Before clicking: press ctrl, move the mouse down, press ctrl again. Off by "
+                     "default - turn it on if the failsafe needs the camera to look at the ground. "
+                     "Some setups look up instead, so leave it off if that happens to you.")
 
     def build_chest_card(self, parent):
         """Female Raid: where the chests are on the screen (the same two coordinates as
@@ -5655,6 +6018,9 @@ class SettingsWindow(tk.Toplevel):
             hours = wh["graph_hours"]      # box is empty / being typed: keep the old value
         wh["graph_hours"] = min(MAX_GRAPH_HOURS, max(1, hours))
         wh["notify_error"] = bool(self.v_error.get())
+        wh["use_bot"] = bool(self.v_bot.get())
+        wh["bot_token"] = self.v_token.get().strip()
+        wh["channel_id"] = self.v_channel.get().strip()
         fam = self.v_family.get()
         old_fam = settings["family"]
         settings["family"] = fam if fam in FAMILIES else DEFAULT_FAMILY
@@ -5680,10 +6046,12 @@ class SettingsWindow(tk.Toplevel):
         except ValueError:
             if not self.v_fs_x.get().strip() and not self.v_fs_y.get().strip():
                 fs["click_x"] = fs["click_y"] = None     # both empty = default spot
+        fs["look_down"] = bool(self.v_fs_look.get())
         self.commit_chests()
         save_stats()
+        bot_restart()                       # start / stop the Discord command listener if needed
         # gentle warnings (it still saves what was typed)
-        bad_url = bool(wh["url"]) and not webhook_url()
+        bad_url = (not wh["use_bot"]) and bool(wh["url"]) and not webhook_url()
         self.hint_url.configure(
             text="That doesn't look like a Discord webhook URL." if bad_url else "")
         bad_uid = wh["mention"] and not wh["user_id"].isdigit()
@@ -5691,6 +6059,9 @@ class SettingsWindow(tk.Toplevel):
             text="The user ID must be numbers only." if bad_uid else
                  self.UID_HELP,
             fg="#f87171" if bad_uid else App.SUB)
+        bad_bot = wh["use_bot"] and bool(wh["bot_token"] or wh["channel_id"]) and not bot_ready()
+        self.hint_bot.configure(
+            text="Check the bot token and the channel ID (numbers only)." if bad_bot else "")
 
     def say(self, msg, error=False, good=False):
         self.status.configure(text=msg,
@@ -5717,14 +6088,14 @@ def pick_screen_spot(owner, prompt, on_pick):
     Raid chests."""
     if _spot_picker["win"] is not None:
         return
-    sw, sh = owner.winfo_screenwidth(), owner.winfo_screenheight()
+    ml, mt, sw, sh = macro_monitor_rect(owner)     # the monitor the macro runs on
     pk = tk.Toplevel(owner)
     _spot_picker["win"] = pk
     pk.overrideredirect(True)
     pk.attributes("-topmost", True)
     pk.attributes("-alpha", 0.55)                    # the tint
     pk.configure(bg="black", cursor="fleur")         # "fleur" = the four-arrow move cursor
-    pk.geometry(f"{sw}x{sh}+0+0")
+    pk.geometry(f"{sw}x{sh}{ml:+d}{mt:+d}")
     tk.Label(pk, text=prompt, font=(App.FONT, 16, "bold"), fg="white", bg="black",
              cursor="fleur").pack(pady=40)
 
@@ -5742,9 +6113,9 @@ def pick_screen_spot(owner, prompt, on_pick):
         tip.update_idletasks()
         w, h = tip.winfo_reqwidth(), tip.winfo_reqheight()
         tx, ty = x + 18, y + 18                      # bottom right of the cursor
-        if tx + w > sw:                              # flip near the screen edges
+        if tx + w > ml + sw:                         # flip near the screen edges
             tx = x - 18 - w
-        if ty + h > sh:
+        if ty + h > mt + sh:
             ty = y - 18 - h
         tip.geometry(f"+{tx}+{ty}")
 
@@ -6569,7 +6940,7 @@ class AssetOverrideWindow(tk.Toplevel):
         self.test_stop = None
         self.test_job = None
         self.indicators = {}              # file name -> the little "Seen / Not seen" label
-        self.title("ymir - assets")
+        self.title("ymir - fix image detection")
         try:
             self.iconbitmap(asset_path(ICON_FILE))
         except (tk.TclError, OSError):
@@ -6802,7 +7173,7 @@ class AssetOverrideWindow(tk.Toplevel):
             log(f"Asset test: could not read the screen ({e})")
             return
         try:
-            mon = sct.monitors[MONITOR_INDEX]
+            mon = pick_monitor(sct.monitors)
             scale = FORCE_SCALE if FORCE_SCALE else mon["height"] / BASE_HEIGHT
             entries, was_seen = None, set()
             while not stop.is_set():
@@ -6999,6 +7370,7 @@ def main():
     ensure_override_dir() # Documents\\Ymir Macro\\asset_override: users drop their own pictures here
     apply_settings()
     register_hotkeys()
+    bot_restart()         # Discord bot mode: start listening for !commands
     root = tk.Tk()
     App(root)
     push_stats(save=False)  # show the saved numbers right away
