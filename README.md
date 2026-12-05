@@ -3,6 +3,7 @@
 AOT:R macro with a clean status window. Uses external keyboard/mouse input only. Farms **Outskirts : Skirmish** missions (must have Colossal serum) and the **Female Raid** and **Colossal Raid**, and lets you write or record your own macros.
 Made with love and passion. Watch the Explanation [here](https://www.youtube.com/watch?v=PebrFqLHBug).
 
+[![YouTube](https://img.shields.io/badge/YouTube-Subscribe-FF0000?logo=youtube&logoColor=white)](https://www.youtube.com/@SOULisCOOL1)
 [![Support me on Patreon](https://img.shields.io/badge/Patreon-Support%20SOULvoid-f96854?logo=patreon&logoColor=white)](https://www.patreon.com/cw/SOULvoid)
 
 ## Features
