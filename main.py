@@ -20,7 +20,8 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import font as tkfont
 
 import cv2
 import mss
@@ -95,6 +96,15 @@ class _MacKeyboard:
         name = self._name(key)
         if name:
             self._down.discard(self._base(name))
+            event = types.SimpleNamespace(name=name, is_keypad=False)
+            with self._lock:
+                entries = list(self._entries.values())
+            for kind, _spec, handler in entries:
+                if kind == "anyup":
+                    try:
+                        handler(event)
+                    except Exception:  # noqa: BLE001
+                        pass
 
     def _add(self, kind, spec, handler):
         self._ensure()
@@ -112,6 +122,9 @@ class _MacKeyboard:
 
     def on_press(self, handler):
         return self._add("any", None, handler)
+
+    def on_release(self, handler):
+        return self._add("anyup", None, handler)
 
     def remove_hotkey(self, hid):
         self.unhook(hid)
@@ -153,7 +166,7 @@ if IS_WIN:
     pydirectinput.moveTo = _moveTo
 
 # ----------------------------- SETTINGS ---------------------------------
-VERSION = "v1.4.6"        # release version tag
+VERSION = "v1.6.1"        # release version tag
                           # (shown in the footer, next to "Always on top")
 
 # --- Update checker (footer > Updates) ---
@@ -164,6 +177,8 @@ UPDATE_TIMEOUT = 15                # seconds before a GitHub request is given up
 # --- Window logo (keep next to this script; falls back to the text "ymir" if missing) ---
 LOGO_FILE = "ymir_logo_app.png"
 ICON_FILE = "ymir.ico"   # window / taskbar icon (the lambda); skipped if missing
+FILE_ICON_FILE = "ymir_file.ico"   # icon of the .ymir files in Explorer (only the lambda: white, black outline,
+                                   # transparent). Lives in the image folder next to ymir.ico; skipped if missing
 
 # --- Retry button detection ---
 TEMPLATE_FILE = "retry_text.png"     # just the word RETRY (keep next to this script)
@@ -221,14 +236,11 @@ SERUM_KINDS = ("attack_serum", "armor_serum", "female_serum", "beast_serum", "co
 def active_loot_kinds():
     """The loot kinds looked for with the config that is picked now: raids have vessels instead of
     scrolls (fragments and serums are looked for in both)."""
-    raid = settings["family"] == "Female Raid"
+    raid = raid_counting()
     return [k for k in LOOT_FILES if k != ("scroll" if raid else "vessel")]
 LOOT_THRESHOLD = 0.75     # lower it if loot is missed, raise it if you get false hits
 LOOT_SCAN_TIME = 1.0      # seconds spent looking (items can fade in) before clicking retry
 LOOT_SCAN_STEP = 0.25     # seconds between looks during that time
-LOOT_FIX_SCALES = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15,
-                   1.2, 1.3, 1.4, 1.5, 1.65, 1.8, 2.0]   # "Fix loot tracking": icon sizes tried
-LOOT_FIX_RELAX = 0.05     # "Fix loot tracking": loot threshold is this much lower (resized icons are blurrier)
 LOW_LOOT_SCAN_TIME = 3.0  # low quality only: the loot is looked for ONLY during this many seconds
                           # right after the retry click (nothing is looked for before the click)
 SAVE_LOOT_DEBUG = False    # saves last_end_scan.png with boxes around the result + loot found
@@ -251,9 +263,10 @@ ABILITY4_COOLDOWN_MARGIN = 0.3     # tiny extra, so ability 4 is surely off cool
 
 # --- Stuck-mission rescue (a very rare obscure bug after the shift can leave the macro stuck) ---
 MISSION_TIMEOUT = 120.0     # DEFAULT failsafe time (2 min); the live value is in Settings > Configs > Failsafe
-MIN_FAILSAFE_SECONDS = 10   # the failsafe time can't be set lower than this
+MIN_FAILSAFE_SECONDS = 90   # the failsafe time can't be set lower than this
 MAX_FAILSAFE_MINUTES = 60
 RESCUE_CLICK_DELAY = 0.5    # seconds between the failsafe clicks
+SHIFTLOCK_CLICK_DELAY = 2.0 # seconds between the look-down and the clicking when shift lock is on
 # Before clicking, the character is forced to look at the ground: press ctrl, move the mouse down
 # for LOOK_DOWN_TIME seconds, press ctrl again.
 # Before that look-down, ability 2 is ALWAYS spammed for STILL_SHIFTED_SPAM_TIME (it ejects the
@@ -286,7 +299,6 @@ LOW_FOLDER = "low quality fix"   # inside the image folder: the low graphics loo
 AFTER_ABILITY_DELAY = 0.6        # pause after ability 3 / 4
 AFTER_STRAFE_DELAY = 0.3         # Shiki: pause after the strafe, before ability 3
 BLOOD_STRAFE_LEFT_TIME = 8.0     # Blood Awakening: A is held this long after the movement, before the shift
-AFTER_STRAFE_DELAY_FAST = 0.0    # Universal / Blood Awakening: go straight to ability 3 / 5 after the strafe
 AFTER_ABILITY2_DELAY = 1.5       # pause after ability 2, before the dash sequence starts
 DOUBLE_TAP_GAP = (0.06, 0.12)    # seconds between the two presses of ONE dash/strafe
 STRAFE_DELAY = (0.15, 0.25)      # seconds between A strafes while buying time (~0.2)
@@ -359,7 +371,7 @@ MOVE_SHIFTED_BADGES = {
     "Right": ("R", "#14b8a6", "#ffffff"),
     "Stand": ("S", "#7a8398", "#ffffff"),
 }
-FAMILIES = ("Shiki", "Universal", "Blood Awakening", "Female Raid")
+FAMILIES = ("Shiki", "Universal", "Blood Awakening", "Female Raid", "Colossal Raid")
 DEFAULT_FAMILY = "Shiki"
 FAMILY_LABELS = {f: f for f in FAMILIES}   # what the dropdown shows
 FAMILY_TAGS = {}   # entry -> tag text in the dropdown ("WIP" yellow, "Beta" blue), e.g. {"Universal": "Beta"}
@@ -369,7 +381,9 @@ FAMILY_BADGES = {
     "Universal":       ("U", "#facc15", "#1a1500"),   # yellow U
     "Blood Awakening": ("B", "#ef4444", "#ffffff"),   # red B
     "Female Raid":     ("F", "#ef4444", "#ffffff"),   # red F
+    "Colossal Raid":   ("C", "#f97316", "#1c0a00"),   # orange C
 }
+BUILTIN_RAIDS = ("Female Raid", "Colossal Raid")
 
 # --- Family "Female Raid": pictures it needs (same two folders / asset_override rules as the others) ---
 RAID_SKIP_FILE = "skip.png"          # the skip button
@@ -379,18 +393,21 @@ RAID_FINISH_FILE = "finish_button.png"   # the finish button
 RAID_HEATWAVE_FILE = "heatwave.png"      # seen after the Nth skip -> ability 1 is spammed
 RAID_HEATWAVE_THRESHOLD = 0.80
 KEY_RAID_SKIP = "e"              # pressed over and over while the skip button is on screen
-RAID_SKIP_THRESHOLD = 0.80       # lower them if the buttons aren't being detected
+RAID_SKIP_THRESHOLD = 0.67       # (skip button lowered from 0.80 - it was detected late) lower them if the buttons aren't being detected
 RAID_FINISH_THRESHOLD = 0.80
-RAID_SKIP_SPAM_TIME = 0.5        # spam E this long every time the skip button is seen
+RAID_SKIP_FIRST_SPAM_TIME = 0.5  # the FIRST skip button: spam E this long (fixed)
+RAID_SKIP_SPAM_TIME = 2.0        # every skip button after the first: spam E this long (runs in the background, alongside other actions)
 RAID_SKIP_SPAM_INTERVAL = 0.1    # seconds between those E presses
 RAID_SKIP_NUMBER = 3             # after this skip button (the first one = no. 1) the macro waits for heatwave.png
 RAID_HEATWAVE_TIME = 6.0         # after the Nth skip the macro waits for heatwave.png, then spams ability 1 this long
 RAID_HEATWAVE_INTERVAL = 0.1
-RAID_A3_TIME = 3.0               # opening: after ability 1, spam ability 3 this long
+RAID_A3_TIME = 2.5               # opening: after ability 1, spam ability 3 this long
 RAID_A3_INTERVAL = 0.1
-RAID_A5_TIME = 2.0               # then ability 5 this long
+RAID_A5_TIME = 3.0               # then ability 5 this long
 RAID_A5_INTERVAL = 0.1
+RAID_A5_EXTRA = 3.0               # ability 5 keeps being spammed this long INSIDE the wait below (the shift is still starting)
 RAID_WAIT_TIME = 17.0            # then wait this long
+RAID_OPEN_A1_TIME = 2.0          # opening: ability 1 is spammed this long first
 RAID_A1_TIME = 4.0               # then spam ability 1 this long
 RAID_A1_INTERVAL = 0.1
 RAID_RANDOM_GAP = 2.0            # then ability 4 -> 3 -> 2 (over and over), one every this many seconds, until the raid ends
@@ -401,10 +418,39 @@ RAID_FINISH_WAIT = 30.0          # ... then the macro waits (at most) this long 
 RAID_FINISH_CLICK_TIME = 2.0     # the finish button is clicked over and over this long
 RAID_FINISH_CLICK_INTERVAL = 0.1
 RAID_FAILSAFE_AFTER_SEQUENCE = 180.0   # raid failsafe (fixed, not the Failsafe timer): this long after the shifting + waiting sequence ...
-RAID_FAILSAFE_MAX_TIME = 300.0         # ... or when the raid has lasted this long (5 min), whichever comes first
+RAID_FAILSAFE_MAX_TIME = 180.0         # ... or when the raid has lasted this long (3 min), whichever comes first
 RAID_FINISH_LOOK = 0.1          # seconds between two looks for the finish button while a chest opens (not editable)
 RAID_LOOP_DELAY = 0.02           # seconds between two checks while waiting during a raid (not editable)
 RAID_LOOK_INTERVAL = 0.05        # seconds between two looks for the skip / finish button (not editable)
+
+# --- Family "Colossal Raid": the skip button starts the raid (like Female Raid). Every later
+# skip spams E. The 2nd skip holds W, then shifted ability 4, ability 2, ability 4, ability 5.
+# The retry button is the end. Chests, the finish button and loot use the same path as Female Raid. ---
+COLOSSAL_E_TIME = 0.5            # every skip button: spam E this long (in the background)
+COLOSSAL_A3_TIME = 1.5           # before the shift: ability 3
+COLOSSAL_WAIT_BEFORE_A3 = 2.0     # wait before the first ability 3 (configurable)
+COLOSSAL_A5_TIME = 2.3           # before the shift: ability 5
+COLOSSAL_WAIT_AFTER_A5 = 6.0     # then the shift (the activity window says "Shifting")
+COLOSSAL_SHIFT_AIM_START = 1.0   # while shifting: the aim spot is spam-clicked from this long after the shift starts ...
+COLOSSAL_SHIFT_AIM_END = 1.0     # ... until this long before the shift ends
+COLOSSAL_A3_AGAIN = 2.0          # after the shift: shifted ability 3
+COLOSSAL_WAIT_BEFORE_A2 = 3.0    # then wait
+COLOSSAL_A2_TIME = 3.0           # then shifted ability 2
+COLOSSAL_WAIT_AFTER_A2 = 0.2     # pause after shifted ability 2, before shifted ability 1
+COLOSSAL_A1_TIME = 2.0           # then spam shifted ability 1 this long
+COLOSSAL_W_HOLD = 2.6            # after the 2nd skip: hold W this long, then let go
+COLOSSAL_S4_TIME = 0.8           # then shifted ability 4
+COLOSSAL_A2_AFTER = 7.8          # then ability 2
+COLOSSAL_A4_TIME = 3.0           # then ability 4
+COLOSSAL_A5_AFTER = 3.0          # then ability 5
+COLOSSAL_A3_FINAL = 3.2          # then ability 3
+COLOSSAL_LOOP_A4_TIME = 2.0      # then, until retry: ability 4 this long ...
+COLOSSAL_LOOP_A5_TIME = 2.0      # ... then ability 5 this long, over and over
+COLOSSAL_AIM_DELAY = 1.0         # "Adjusting Aim": starts this long after ability 5 is done (= when the shift starts) ...
+COLOSSAL_AIM_TIME = 1.3          # ... and the aim spot is spam-clicked for exactly this long
+COLOSSAL_AIM_MOVE_LEAD = 0.2     # the mouse is moved onto the aim spot this much earlier, so the clicks start on time
+COLOSSAL_FORWARD_KEY = "w"
+COLOSSAL_SPAM_INTERVAL = 0.1     # seconds between those presses
 
 
 # --- Edit configs (Settings > Configs > Abilities > Edit configs) ---
@@ -431,6 +477,30 @@ def _fast_mode_field(on=False):
               "win/loss and loot are logged right after from the screenshot taken then, and the next "
               "mission starts without the extra wait after its start icon shows. Loot that only fades in "
               "after the retry button can be missed.")
+
+
+def _raid_chest_fields():
+    """Chest + finish-button timings. Female Raid and Colossal Raid each keep their own copy."""
+    return [
+        _f("chest1", "Chest 1", "spot", None, 0, 20000, "Chests",
+           "Screen coordinate of chest 1. Pick it with the Pick button (click on the chest) - the raid "
+           "needs it."),
+        _f("chest2", "Chest 2", "spot", None, 0, 20000, "Chests",
+           "Screen coordinate of chest 2."),
+        _f("open_chest2", "Open chest 2", "bool", True, 0, 1, "Chests",
+           "On: chest 2 is opened too. Off: only chest 1 is opened."),
+        _f("chest_click_time", "Click spam time", "sec", RAID_CHEST_CLICK_TIME, 0, 30, "Chests",
+           "A chest is clicked over and over this long."),
+        _f("chest_click_interval", "Click spam interval", "sec", RAID_CHEST_CLICK_INTERVAL, 0.02, 5,
+           "Chests", "Pause between those clicks."),
+        _f("finish_wait", "Max wait for finish button", "sec", RAID_FINISH_WAIT, 1, 300, "Chests",
+           "After clicking a chest the macro looks for finish_button.png - when it shows up the "
+           "chest is open. This is the longest it waits for it (the status card says Opening chest)."),
+        _f("finish_click_time", "Click spam time", "sec", RAID_FINISH_CLICK_TIME, 0, 30,
+           "Finish button", "The finish button is clicked over and over this long."),
+        _f("finish_click_interval", "Click spam interval", "sec", RAID_FINISH_CLICK_INTERVAL, 0.02, 5,
+           "Finish button", "Pause between those clicks."),
+    ]
 
 
 def _shift_fields():
@@ -509,8 +579,6 @@ CONFIG_FIELDS = {
     "Universal": [
         _skip_ability2_field(),
         _fast_mode_field(),
-        _f("after_strafe", "Wait after strafe", "sec", AFTER_STRAFE_DELAY_FAST, 0, 10, "Ability 3",
-           "Pause between the strafe and ability 3."),
         _f("look_time", "Look down time", "sec", LOOK_DOWN_TIME, 0, 20, "Look down",
            "Seconds the mouse is dragged down (ctrl, mouse down, ctrl)."),
         _f("look_pixels", "Pixels per step", "pix", LOOK_DOWN_PIXELS, 1, 200, "Look down",
@@ -531,25 +599,7 @@ CONFIG_FIELDS = {
         _f("strafe_gap", "Gap between strafes", "range", STRAFE_DELAY, 0, 5, "Start of the shift",
            "Random pause between two strafes while strafing left."),
     ] + _shift_fields(),
-    "Female Raid": [
-        _f("chest1", "Chest 1", "spot", None, 0, 20000, "Chests",
-           "Screen coordinate of chest 1. Pick it with the Pick button (click on the chest) - the raid "
-           "needs it."),
-        _f("chest2", "Chest 2", "spot", None, 0, 20000, "Chests",
-           "Screen coordinate of chest 2."),
-        _f("open_chest2", "Open chest 2", "bool", True, 0, 1, "Chests",
-           "On: chest 2 is opened too. Off: only chest 1 is opened."),
-        _f("chest_click_time", "Click spam time", "sec", RAID_CHEST_CLICK_TIME, 0, 30, "Chests",
-           "A chest is clicked over and over this long."),
-        _f("chest_click_interval", "Click spam interval", "sec", RAID_CHEST_CLICK_INTERVAL, 0.02, 5,
-           "Chests", "Pause between those clicks."),
-        _f("finish_wait", "Max wait for finish button", "sec", RAID_FINISH_WAIT, 1, 300, "Chests",
-           "After clicking a chest the macro looks for finish_button.png - when it shows up the "
-           "chest is open. This is the longest it waits for it (the status card says Opening chest)."),
-        _f("finish_click_time", "Click spam time", "sec", RAID_FINISH_CLICK_TIME, 0, 30,
-           "Finish button", "The finish button is clicked over and over this long."),
-        _f("finish_click_interval", "Click spam interval", "sec", RAID_FINISH_CLICK_INTERVAL, 0.02, 5,
-           "Finish button", "Pause between those clicks."),
+    "Female Raid": _raid_chest_fields() + [
         _fast_mode_field(True),     # on by default for the raid
         _f("skip_spam_time", "E spam time", "sec", RAID_SKIP_SPAM_TIME, 0, 30, "Skip button",
            "How long E is spammed every time the skip button is seen."),
@@ -567,16 +617,20 @@ CONFIG_FIELDS = {
            "Heatwave",
            "After the 3rd skip, every time heatwave.png is seen the ability 1 spam is done (ability 4 "
            "once first). This many seconds must have passed since the last one ended. 0 = no pause."),
-        _f("a3_time", "Ability 3 spam time", "sec", RAID_A3_TIME, 0, 60, "Opening",
-           "After the first skip: ability 1 once, then ability 3 is spammed this long."),
-        _f("a3_interval", "Ability 3 spam interval", "sec", RAID_A3_INTERVAL, 0.02, 5, "Opening",
+        _f("open_a1_time", "First ability 1 spam time", "sec", RAID_OPEN_A1_TIME, 0, 60, "Buffing / pre-shift",
+           "After the first skip: ability 1 is spammed this long first (uses the ability 1 spam interval below)."),
+        _f("a3_time", "Ability 3 spam time", "sec", RAID_A3_TIME, 0, 60, "Buffing / pre-shift",
+           "Then ability 3 is spammed this long."),
+        _f("a3_interval", "Ability 3 spam interval", "sec", RAID_A3_INTERVAL, 0.02, 5, "Buffing / pre-shift",
            "Pause between those presses."),
-        _f("a5_time", "Ability 5 spam time", "sec", RAID_A5_TIME, 0, 60, "Opening",
+        _f("a5_time", "Ability 5 spam time", "sec", RAID_A5_TIME, 0, 60, "Buffing / pre-shift",
            "Then ability 5 is spammed this long."),
-        _f("a5_interval", "Ability 5 spam interval", "sec", RAID_A5_INTERVAL, 0.02, 5, "Opening",
+        _f("a5_interval", "Ability 5 spam interval", "sec", RAID_A5_INTERVAL, 0.02, 5, "Buffing / pre-shift",
            "Pause between those presses."),
+        _f("a5_extra", "Extra ability 5 spam while shifting", "sec", RAID_A5_EXTRA, 0, 60, "Buffing / pre-shift",
+           "Ability 5 keeps being pressed this long inside the wait below (the shift is still starting)."),
         _f("wait_time", "Wait before ability 1", "sec", RAID_WAIT_TIME, 0, 120, "Opening",
-           "Pause after the ability 5 spam."),
+           "Pause after the ability 5 spam (the extra ability 5 spam above runs inside it)."),
         _f("a1_time", "Ability 1 spam time", "sec", RAID_A1_TIME, 0, 60, "Opening",
            "Then ability 1 is spammed this long."),
         _f("a1_interval", "Ability 1 spam interval", "sec", RAID_A1_INTERVAL, 0.02, 5, "Opening",
@@ -586,10 +640,71 @@ CONFIG_FIELDS = {
            "After the opening ability 4, 3, 2 are pressed one after the other (then again from 4), "
            "one this often, until the raid ends."),
     ],
+    "Colossal Raid": _raid_chest_fields() + [
+        _f("aim", "Aim location", "spot", None, 0, 20000, "Aim",
+           "Screen coordinate spam-clicked while shifting and during shifted ability 3. Pick it in "
+           "Settings > Configs (the chest section, while Colossal Raid is selected)."),
+        _fast_mode_field(True),     # loot + retry click: same fast path as Female Raid
+        _f("e_time", "E spam time", "sec", COLOSSAL_E_TIME, 0, 30, "Skip button",
+           "The first skip button starts the raid. Every time the skip button is seen, E is spammed "
+           "this long in the background. The retry button ends the raid."),
+        _f("wait_before_a3", "Wait before ability 3", "sec", COLOSSAL_WAIT_BEFORE_A3, 0, 60, "Before shifting",
+           "Wait this long before the first ability 3."),
+        _f("a3_time", "Ability 3 spam time", "sec", COLOSSAL_A3_TIME, 0, 60, "Before shifting",
+           "Before the shift: ability 3 is spammed this long."),
+        _f("a5_time", "Ability 5 spam time", "sec", COLOSSAL_A5_TIME, 0, 60, "Before shifting",
+           "Then ability 5 is spammed this long."),
+        _f("wait_after_a5", "Shifting time", "sec", COLOSSAL_WAIT_AFTER_A5, 0, 120, "Before shifting",
+           "After ability 5 the macro waits this long. The activity window says Shifting."),
+        _f("shift_aim_start", "Aim spam starts after", "sec", COLOSSAL_SHIFT_AIM_START, 0, 120,
+           "Before shifting",
+           "While shifting, the aim spot is spam-clicked starting this long after the shift starts."),
+        _f("shift_aim_end", "Aim spam stops before end", "sec", COLOSSAL_SHIFT_AIM_END, 0, 120,
+           "Before shifting",
+           "The aim spam while shifting stops this long before the shift ends."),
+        _f("a3_again", "Shifted ability 3 spam time", "sec", COLOSSAL_A3_AGAIN, 0, 60, "After shifting",
+           "After the shift, shifted ability 3 is spammed this long (the aim spot is spam-clicked "
+           "at the same time)."),
+        _f("wait_before_a2", "Wait before shifted ability 2", "sec", COLOSSAL_WAIT_BEFORE_A2, 0, 120,
+           "After shifting",
+           "Pause after shifted ability 3, before shifted ability 2."),
+        _f("a2_time", "Shifted ability 2 spam time", "sec", COLOSSAL_A2_TIME, 0, 60, "After shifting",
+           "Shifted ability 2 is spammed this long."),
+        _f("wait_after_a2", "Wait after shifted ability 2", "sec", COLOSSAL_WAIT_AFTER_A2, 0, 120,
+           "After shifting",
+           "Pause after shifted ability 2, before shifted ability 1."),
+        _f("a1_time", "Shifted ability 1 spam time", "sec", COLOSSAL_A1_TIME, 0, 60, "After shifting",
+           "After the wait, shifted ability 1 is spammed this long. "
+           "Ability 1 is the Escape grab key (Settings > Keybinds)."),
+        _f("w_hold", "Hold W", "sec", COLOSSAL_W_HOLD, 0, 60, "After 2nd skip",
+           "When the 2nd skip button is seen, W is held this long and then released."),
+        _f("s4_time", "Shifted ability 4 spam time", "sec", COLOSSAL_S4_TIME, 0, 60, "After 2nd skip",
+           "After letting go of W, shifted ability 4 is spammed this long."),
+        _f("a2_after", "Ability 2 spam time", "sec", COLOSSAL_A2_AFTER, 0, 60, "After 2nd skip",
+           "Then ability 2 is spammed this long."),
+        _f("a4_time", "Ability 4 spam time", "sec", COLOSSAL_A4_TIME, 0, 60, "After 2nd skip",
+           "Then ability 4 is spammed this long."),
+        _f("a5_after", "Ability 5 spam time", "sec", COLOSSAL_A5_AFTER, 0, 60, "After 2nd skip",
+           "Then ability 5 is spammed this long."),
+        _f("a3_final", "Ability 3 spam time", "sec", COLOSSAL_A3_FINAL, 0, 60, "After 2nd skip",
+           "Then ability 3 is spammed this long."),
+        _f("loop_a4_time", "Repeat: ability 4 spam time", "sec", COLOSSAL_LOOP_A4_TIME, 0, 60,
+           "After 2nd skip",
+           "After all of the above: ability 4 is spammed this long, then ability 5, over and over "
+           "until the retry button shows up (the finish button is watched meanwhile)."),
+        _f("loop_a5_time", "Repeat: ability 5 spam time", "sec", COLOSSAL_LOOP_A5_TIME, 0, 60,
+           "After 2nd skip",
+           "The ability 5 part of that repeat."),
+        _f("spam_interval", "Spam interval", "sec", COLOSSAL_SPAM_INTERVAL, 0.02, 5, "Presses",
+           "Pause between the E and ability presses above."),
+    ],
 }
 CONFIG_INDEX = {sec: {f[0]: f for f in fields} for sec, fields in CONFIG_FIELDS.items()}
 # fields that live in Settings > Configs instead of the Edit configs window (still saved in the same place)
-CONFIG_HIDDEN = {"Female Raid": ("chest1", "chest2")}
+CONFIG_HIDDEN = {
+    "Female Raid": ("chest1", "chest2"),
+    "Colossal Raid": ("chest1", "chest2", "aim"),   # picked in Settings > Configs, not in this list
+}
 CONFIG_BADGES = dict(FAMILY_BADGES, Movement=("M", "#a78bfa", "#1a1033"))   # purple M
 CONFIG_INFO = {
     "Movement": "Used by every config: the wait after ability 2, the dashing and the strafe.",
@@ -597,6 +712,8 @@ CONFIG_INFO = {
     "Universal": "Used while the Universal abilities are selected.",
     "Blood Awakening": "Used while the Blood Awakening abilities are selected.",
     "Female Raid": "Used while Female Raid is selected. (The chest locations are set in Settings > Configs.)",
+    "Colossal Raid": "Used while Colossal Raid is selected. Timings before the shift and after the shift "
+                     "are separate. The aim spot and the chest locations are set in Settings > Configs.",
 }
 
 
@@ -651,10 +768,32 @@ def parse_spot_text(spec, texts):
     return val is not None, val
 
 
+# Female Raid and Colossal Raid use the SAME chest coordinates: they are kept under Female Raid
+SHARED_CHEST_KEYS = ("chest1", "chest2")
+CHEST_COORD_SECTION = "Female Raid"
+
+
+def share_chest_spots():
+    """Move chest coordinates an older version saved under Colossal Raid over to Female Raid (an
+    existing Female Raid coordinate wins), so both raids read one and the same spot."""
+    tm = settings["timings"]
+    col = tm.get("Colossal Raid")
+    if not col:
+        return
+    for key in SHARED_CHEST_KEYS:
+        if key in col:
+            val = col.pop(key)
+            tm.setdefault(CHEST_COORD_SECTION, {}).setdefault(key, val)
+    if not col:
+        tm.pop("Colossal Raid", None)
+
+
 def tv(section, key):
     """The live value of one editable timing: the user's saved value, else its default.
     A key the config doesn't have (e.g. fast_mode / skip_ability2 on Female Raid) reads as off."""
-    spec = CONFIG_INDEX[section].get(key)
+    if key in SHARED_CHEST_KEYS:
+        section = CHEST_COORD_SECTION       # chest coordinates: the same for both raids
+    spec = CONFIG_INDEX.get(section, {}).get(key)     # a custom macro has no timings: reads as off
     if spec is None:
         return False
     val = settings["timings"].get(section, {}).get(key)
@@ -751,8 +890,15 @@ def _font_or(family, fallback="Segoe UI"):
     return family if (not _font_names or family.lower() in _font_names) else fallback
 
 
+_palette_cache = {}
+
+
 def build_palette(name):
-    """All colours + style values of one theme, as a dict (keys become App.<KEY>)."""
+    """All colours + style values of one theme, as a dict (keys become App.<KEY>). Built once per
+    theme, then reused (the theme cards ask for every theme each time the UI tab is built)."""
+    hit = _palette_cache.get(name)
+    if hit is not None:
+        return hit
     spec = THEMES.get(name) or THEMES[DEFAULT_THEME]
     bg, card, text, sub, accent = spec["colors"]
     m = _mix
@@ -786,6 +932,7 @@ def build_palette(name):
     P.update(spec["style"])
     P["FONT"] = _font_or(P["FONT"])
     P["MONO"] = _font_or(P["MONO"], "Courier New")
+    _palette_cache[name] = P
     return P
 
 MAX_GRAPH_HOURS = 24             # the stats graph interval can be 1 .. this many hours
@@ -837,9 +984,9 @@ def asset_path(filename):
     return os.path.join(getattr(sys, "_MEIPASS", app_dir()), IMAGE_FOLDER, filename)
 
 
-GUIDE_FOLDER = "guides"     # the Guide window reads build_<name>.md from here
+GUIDE_FOLDER = "guides"     # the Guide window reads <name>.md (or build_<name>.md) from here
 GUIDE_NAMES = {"Shiki": "shiki", "Universal": "universal", "Blood Awakening": "blood",
-               "Female Raid": "female"}      # family -> the <name> part of the md file names
+               "Female Raid": "female", "Colossal Raid": "colossal", "Discord": "webhook"}      # family -> the <name> part of the md file names
 
 
 def guide_path(filename):
@@ -848,6 +995,63 @@ def guide_path(filename):
     if os.path.exists(local):
         return local
     return os.path.join(getattr(sys, "_MEIPASS", app_dir()), GUIDE_FOLDER, filename)
+
+
+# ----- pictures from the web inside a guide: ![text](https://...) -----
+# They are downloaded once into Documents\\Ymir Macro\\guide_cache (so they also show offline afterwards).
+GUIDE_CACHE_FOLDER = "guide_cache"
+GUIDE_WEB_TIMEOUT = 10.0
+GUIDE_WEB_MAX_BYTES = 12 * 1024 * 1024
+_guide_web = {"loading": set(), "failed": set(), "version": 0}     # shared by every Guide window
+_guide_web_lock = threading.Lock()
+
+
+def is_web_url(text):
+    return re.match(r"https?://", text.strip(), re.IGNORECASE) is not None
+
+
+def guide_cache_file(url):
+    """Where the downloaded copy of a web picture lives (None if the folder can't be made)."""
+    path = os.path.join(data_dir(), GUIDE_CACHE_FOLDER)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        return None
+    return os.path.join(path, hashlib.sha1(url.encode("utf-8")).hexdigest()[:24] + ".img")
+
+
+def guide_web_download(url):
+    """Thread: download one web picture into the cache. Marks it failed if it can't be read as a picture."""
+    ok = False
+    try:
+        dest = guide_cache_file(url)
+        if dest is not None:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (compatible; ymir-macro guide)", "Accept": "image/*,*/*;q=0.5"})
+            with urllib.request.urlopen(req, timeout=GUIDE_WEB_TIMEOUT) as r:
+                data = r.read(GUIDE_WEB_MAX_BYTES + 1)
+            if 0 < len(data) <= GUIDE_WEB_MAX_BYTES and \
+                    cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED) is not None:
+                tmp = dest + ".part"
+                with open(tmp, "wb") as fh:
+                    fh.write(data)
+                os.replace(tmp, dest)
+                ok = True
+    except Exception:  # noqa: BLE001 - offline, 404, not a picture ... all just "failed"
+        ok = False
+    with _guide_web_lock:
+        _guide_web["loading"].discard(url)
+        if not ok:
+            _guide_web["failed"].add(url)
+        _guide_web["version"] += 1
+
+
+def guide_web_start(url):
+    with _guide_web_lock:
+        if url in _guide_web["loading"] or url in _guide_web["failed"]:
+            return
+        _guide_web["loading"].add(url)
+    threading.Thread(target=guide_web_download, args=(url,), daemon=True).start()
 
 
 def documents_dir():
@@ -912,11 +1116,22 @@ STEP_NAMES = ["Ability 2", "Dashing", "Strafe", "Ability 3",
 
 RAID_STEP_NAMES = ["Using buffs", "Shifting", "Killing Eren", "Killing Female titan",
                    "Opening chests", "Clicking retry"]
+COLOSSAL_STEP_NAMES = ["Using buffs", "Shifting", "Shifted abilities", "After 2nd skip",
+                       "Repeating 4 / 5", "Opening chests", "Clicking retry"]
+# The sub-actions inside a step still show in the activity text and the log.
+COLOSSAL_STEP_BUFFS, COLOSSAL_STEP_SHIFT, COLOSSAL_STEP_SHIFTED = 0, 1, 2
+COLOSSAL_STEP_AFTER_SKIP2, COLOSSAL_STEP_REPEAT = 3, 4
 
 
 def step_names():
     """The steps shown on the status card for the config that is picked now."""
-    return RAID_STEP_NAMES if settings["family"] == "Female Raid" else STEP_NAMES
+    if settings["family"] == "Colossal Raid":
+        return COLOSSAL_STEP_NAMES
+    if settings["family"] == "Female Raid":
+        return RAID_STEP_NAMES
+    if is_custom(settings["family"]):
+        return CUSTOM_STEP_NAMES
+    return STEP_NAMES
 
 
 # ------------------------------ settings --------------------------------
@@ -954,10 +1169,115 @@ DEFAULT_WEBHOOK = {
 DEFAULT_FAILSAFE = {
     "minutes": 2,       # failsafe triggers when a mission lasts longer than minutes + seconds
     "seconds": 0,
-    "click_x": None,    # where the failsafe clicks (screen pixels). None = X centre, 80% down the Y axis;
+    "click_x": None,    # where the failsafe clicks (screen pixels). None = X centre, 83% down the Y axis;
     "click_y": None,    # a picked coordinate overrides the middle
     "look_down": False, # before clicking: ctrl, mouse moved down, ctrl (off by default)
+    "look_invert": False, # flip the vertical direction of the look (for users whose camera goes the wrong way)
+    "look_time": LOOK_DOWN_TIME,      # Configure window: seconds the mouse is moved down
+    "look_pixels": LOOK_DOWN_PIXELS,  # ... pixels per step
+    "look_step": LOOK_DOWN_STEP,      # ... seconds between two steps
+    "shiftlock": False,   # toggle shift lock: when on, the failsafe does the look-down + a delay
+                          # before clicking; when off it skips both
 }
+RECONNECT_IMAGE_FILE = "disconnect.png"      # the Disconnect Image (saved in asset_override)
+ROBLOX_GAME_ID = 13379208636                 # Reconnect rejoins this game (roblox://placeId=...)
+RECONNECT_THRESHOLD = 0.75                   # how well the Disconnect Image must match
+RECONNECT_CHECK_INTERVAL = 1.0               # look for it this often (seconds)
+RECONNECT_CLOSE_WAIT = 3.0                   # after closing Roblox, before launching it again
+RECONNECT_LOAD_WAIT = 25.0                   # after launching: hands off while the game loads
+RECONNECT_COOLDOWN = 60.0                    # after a rejoin the image is ignored this long
+RECONNECT_CLICK_DELAY = 2.5                  # then: seconds before EACH of the other coordinates is clicked (default;
+                                             # tweakable in Recovery > Reconnect > Configure > Click delay)
+RECONNECT_CLICK_DELAY_RANGE = (0.0, 60.0)    # what the Click delay boxes accept (seconds)
+RECONNECT_PLAY_DELAY = 0.5                   # the wait between Create and Play (default; tweakable like the click delay)
+RECONNECT_PLAY_KEYS = ("m_play", "r_play")   # the Play spots of the Missions / Raids tab (they use that wait)
+DEFAULT_RECONNECT = {"enabled": False, "spots": {}, "click_delay": RECONNECT_CLICK_DELAY,
+                     "play_delay": RECONNECT_PLAY_DELAY}   # Recovery > Reconnect > Configure: off until it is set up
+RECONNECT_FIRST_DELAY = 2.0                  # the first click happens this long after the Select picture is seen
+RECONNECT_RESCUE_LIMIT = 120.0               # a failsafe rescue still running after this long forces a rejoin
+# The two pictures under the coordinates (saved in asset_override, like the Disconnect Image). They are the
+# same for both tabs: the first click (Pick a slot) waits until "Select" is on screen, and
+# Click play (lobby) waits until "Play" is on screen.
+RECONNECT_SELECT_FILE = "reconnect_select.png"
+RECONNECT_PLAY_FILE = "reconnect_play.png"
+RECONNECT_IMAGE_FILES = {"select": RECONNECT_SELECT_FILE, "play": RECONNECT_PLAY_FILE}
+RECONNECT_IMAGE_NAMES = {"disconnect": "Disconnect", "select": "Select", "play": "Play"}
+# every picture of the Images section of the window, in that order (the Disconnect Image is the one the
+# macro watches for; Select / Play gate two of the clicks)
+RECONNECT_ALL_IMAGES = {"disconnect": RECONNECT_IMAGE_FILE, **RECONNECT_IMAGE_FILES}
+RECONNECT_STEP_GATES = {"pick_slot": "select", "click_play_lobby": "play"}   # spot key -> picture it waits for
+RECONNECT_IMAGE_TIMEOUT = 120.0              # a picture that has not shown after this long: rejoin again
+RECONNECT_MAX_ATTEMPTS = 3                   # ... at most this many rejoins in a row
+# Reconnect > Add modifiers: on the FIRST retry window after a rejoin the macro turns on the game's UI
+# navigation (\\), opens the Modifiers button with the arrow keys, presses Enter on every modifier that is
+# switched on, and turns the UI navigation off again.
+MODIFIER_OPEN_KEY = "\\"                       # turns UI navigation on
+MODIFIER_CLOSE_KEY = "\\"                      # turns UI navigation off again
+MODIFIER_KEY_HOLD = 0.04                      # how long every key is held down
+MODIFIER_KEY_GAP = 0.12                       # short pause between two key presses
+MODIFIER_RIGHT_PRESSES = 4                    # right arrow, pressed this many times after UI nav is on
+MODIFIER_MENU_WAIT = 0.4                      # wait after the right presses / after opening the Modifiers button
+MODIFIER_UP_PRESSES = 7                       # the up arrow burst ...
+MODIFIER_UP_TIME = 1.0                        # ... spread over this long (seconds)
+MODIFIER_DOWN_GAP = 0.5                       # delay between all the down arrow presses
+MODIFIER_PRE_DOWNS = 4                        # down presses before Oddball is reached (missions)
+MODIFIER_RAID_PRE_DOWNS = 3                   # ... the same, when the macro is a raid (Oddball is not offered there)
+MODIFIER_COLOSSAL_PRE_DOWNS = 5               # ... colossal raid: 5 downs before injury prone
+MODIFIER_END_DOWNS = 4                        # down presses after Time trial, then Enter
+MODIFIER_TEST_COUNTDOWN = 3                   # Test button: seconds to click into Roblox first
+# (key, name) in the order the menu is walked: one down press per row, Enter only when switched on.
+# The row between Fog and Time trial is skipped (None): down, but no Enter.
+MODIFIER_LIST = (("oddball", "Oddball"), ("injury_prone", "Injury prone"),
+                 ("chronic", "Chronic injuries"), ("fog", "Fog"),
+                 ("time_trial", "Time trial"))
+MODIFIER_ROWS = (("oddball", "Oddball"), ("injury_prone", "Injury prone"),
+                 ("chronic", "Chronic injuries"), ("fog", "Fog"), (None, "Skipped option"),
+                 ("time_trial", "Time trial"))
+COLOSSAL_MODIFIER_LIST = (("injury_prone", "Injury prone"), ("chronic", "Chronic injuries"),
+                          ("time_trial", "Time trial"), ("fog", "Fog"),
+                          ("simple", "Simple"), ("boring", "Boring"),
+                          ("evolution", "Evolution"), ("fatigue", "Fatigue"))
+COLOSSAL_MODIFIER_ROWS = (("injury_prone", "Injury prone"), ("chronic", "Chronic injuries"),
+                          ("fog", "Fog"), (None, "Skipped option"),
+                          ("time_trial", "Time trial"), ("fatigue", "Fatigue"),
+                          ("evolution", "Evolution"), ("boring", "Boring"),
+                          ("simple", "Simple"))
+DEFAULT_MODIFIERS = {"enabled": False, "oddball": False, "injury_prone": False,
+                     "chronic": False, "fog": False, "time_trial": False}   # Reconnect > Add modifiers (off by default)
+DEFAULT_COLOSSAL_MODIFIERS = {"enabled": False, "injury_prone": False, "chronic": False,
+                              "time_trial": False, "fog": False, "simple": True,
+                              "boring": False, "evolution": False, "fatigue": False}
+# the coordinates picked in the Reconnect window (Recovery > Reconnect > Configure), 2 sub tabs.
+# Both tabs start with the same 4 shared coordinates (one set of values, shown in both), then:
+#   Missions - Click missions, then Pick outskirts > Create > Play   (mission macros)
+#   Female Raid - Click Raids, then Pick female raid > Create > Play (raid macros; more raids may follow)
+# (key, name). The whole tab of the macro in use has to be filled in or Reconnect stays off.
+RECONNECT_SHARED_SPOTS = (("pick_slot", "Pick a slot"), ("click_play", "Click play"),
+                          ("choose_lobby", "Choose lobby"), ("click_play_lobby", "Click play (lobby)"))
+RECONNECT_BOTTOM_SPOTS = (("create", "Create"), ("start", "Start"))
+RECONNECT_MISSION_SPOTS = (("click_missions", "Click missions"), ("m_pick_outskirts", "Pick outskirts"))
+RECONNECT_RAID_SPOTS = (("click_raids", "Click Raids"), ("r_pick_female_raid", "Pick female raid"))
+RECONNECT_COLOSSAL_SPOTS = (("click_raids", "Click Raids"), ("r_pick_colossal_raid", "Pick colossal raid"),
+                            ("change_to_aberrant", "Change to aberrant"))
+# Reconnect > Join VIP server (off by default): instead of the "Click play" click, the sequence clicks
+# Click Codes, then VIP server (a Click delay before each), then a Click delay later pastes the code
+# and presses Enter. The rest of the sequence (Choose lobby, ...) goes on as usual.
+RECONNECT_VIP_SPOTS = (("vip_click_codes", "Click Codes"), ("vip_server", "VIP server"))
+RECONNECT_VIP_REPLACES = "click_play"            # the shared spot that is skipped while Join VIP server is on
+RECONNECT_VIP_CODE_KEY = "vip_code"              # step key of the "paste the code + Enter" step
+DEFAULT_VIP = {"enabled": False, "code": "", "server_owner": False}   # Reconnect > Join VIP server
+                                                  # (server_owner on = the code is not pasted, so no code is needed)
+RECONNECT_VIP_PASTE_WAIT = 0.3                   # after the paste, before Enter
+RECONNECT_VIP_LOBBY_KEY = "choose_lobby"         # with Join VIP server on, this click is spammed ...
+RECONNECT_VIP_LOBBY_SPAM_TIME = 1.4              # ... for this long (seconds)
+RECONNECT_VIP_LOBBY_SPAM_INTERVAL = 0.1          # seconds between those clicks
+RECONNECT_TABS = ("Missions", "Female Raid", "Colossal Raid")
+RECONNECT_TAB_SPOTS = {"Missions": RECONNECT_SHARED_SPOTS + RECONNECT_MISSION_SPOTS + RECONNECT_BOTTOM_SPOTS,
+                       "Female Raid": RECONNECT_SHARED_SPOTS + RECONNECT_RAID_SPOTS + RECONNECT_BOTTOM_SPOTS,
+                       "Colossal Raid": RECONNECT_SHARED_SPOTS + RECONNECT_COLOSSAL_SPOTS + RECONNECT_BOTTOM_SPOTS}
+RECONNECT_SPOTS = (RECONNECT_SHARED_SPOTS + RECONNECT_MISSION_SPOTS + RECONNECT_RAID_SPOTS
+                   + RECONNECT_COLOSSAL_SPOTS + RECONNECT_BOTTOM_SPOTS + RECONNECT_VIP_SPOTS)   # every saved key
+FAILSAFE_LOOK_LIMITS = {"look_time": (0.1, 20.0), "look_pixels": (1, 200), "look_step": (0.005, 1.0)}
 
 # the live settings (saved in STATS_FILE under "settings")
 settings = {
@@ -968,6 +1288,10 @@ settings = {
     "move_shifted": DEFAULT_MOVE_SHIFTED,   # direction held at step 9: Left (A) / Right (D) / Stand
     "timings": {},          # Edit configs: {section: {key: value}} - only what the user changed
     "failsafe": dict(DEFAULT_FAILSAFE),     # stuck-mission rescue: time before it triggers + click spot
+    "reconnect": {"enabled": False, "spots": {}, "click_delay": RECONNECT_CLICK_DELAY,
+                  "play_delay": RECONNECT_PLAY_DELAY,
+                  "modifiers": dict(DEFAULT_MODIFIERS),
+                  "vip": dict(DEFAULT_VIP)},   # Recovery tab: the reconnect feature (off by default)
     "retry_scale": None,    # template size that last found the retry button on a non-1080p screen
                             # (None = not found yet). Tried first; updated when another size matches
     "config_section": CONFIG_SECTIONS[0],   # Edit configs: the part that was open last (kept between runs)
@@ -975,8 +1299,12 @@ settings = {
     "compact_ui": False,    # Settings > UI > "Compact mode": while the macro runs, hide the main
                             # window and show the small stats bar instead (off = keep the window)
     "mini_pos": DEFAULT_MINI_POS,   # Settings > UI: Left / Middle / Right edge of Roblox
-    "fix_loot": False,      # Settings > Configs > Fix image detection > "Fix loot tracking" (Beta): look for
-                            # the loot icons at many sizes, for UIs where the drops are resized
+    "animations": False,    # Settings > UI > "GUI animations": slide / fade effects (off = the plain look)
+    "less_windows": True,   # Settings > UI > "Less windows": a window opened from Settings replaces it
+                            # (with a Back button + path) instead of opening on top (off = old way)
+    "show_conf": False,     # Fix image detection: show the Confidence sliders (off = hidden, values kept)
+    "image_conf": {},       # Settings > Configs > Fix image detection: {picture file name: confidence}
+                            # (only the pictures whose slider was moved; the rest use their default)
     "monitor": 1,           # Settings > Keybinds > Monitor: 1 = first monitor, 2 = second, ...
     "window": None,         # {"x", "y", "w", "h"} of the main window (None = never moved/resized)
 }
@@ -1017,7 +1345,7 @@ def load_settings(saved):
             settings["webhook"][key] = value if isinstance(value, type(default)) else default
         hours = settings["webhook"]["graph_hours"]
         settings["webhook"]["graph_hours"] = min(MAX_GRAPH_HOURS, max(1, hours))
-    if saved.get("family") in FAMILIES:
+    if family_valid(saved.get("family")):
         settings["family"] = saved["family"]
     if saved.get("theme") in THEMES:
         settings["theme"] = saved["theme"]
@@ -1037,9 +1365,64 @@ def load_settings(saved):
             settings["failsafe"]["click_x"], settings["failsafe"]["click_y"] = cx, cy
         if isinstance(fs.get("look_down"), bool):
             settings["failsafe"]["look_down"] = fs["look_down"]
-    if saved.get("config_section") in CONFIG_SECTIONS:
+        if isinstance(fs.get("look_invert"), bool):
+            settings["failsafe"]["look_invert"] = fs["look_invert"]
+        if isinstance(fs.get("shiftlock"), bool):
+            settings["failsafe"]["shiftlock"] = fs["shiftlock"]
+        for key, (lo, hi) in FAILSAFE_LOOK_LIMITS.items():
+            v = fs.get(key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                settings["failsafe"][key] = (int(min(hi, max(lo, v))) if key == "look_pixels"
+                                             else float(min(hi, max(lo, v))))
+    if not isinstance(saved, dict):
+        return
+    rc = saved.get("reconnect")
+    if isinstance(rc, dict):
+        spots = rc.get("spots")
+        if isinstance(spots, dict):
+            for key, _name in RECONNECT_SPOTS:
+                v = spots.get(key)
+                if (isinstance(v, (list, tuple)) and len(v) == 2
+                        and all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in v)):
+                    settings["reconnect"]["spots"][key] = [v[0], v[1]]
+        cd = rc.get("click_delay")
+        if isinstance(cd, (int, float)) and not isinstance(cd, bool):
+            lo, hi = RECONNECT_CLICK_DELAY_RANGE
+            settings["reconnect"]["click_delay"] = float(min(hi, max(lo, cd)))
+        pd = rc.get("play_delay")
+        if isinstance(pd, (int, float)) and not isinstance(pd, bool):
+            lo, hi = RECONNECT_CLICK_DELAY_RANGE
+            settings["reconnect"]["play_delay"] = float(min(hi, max(lo, pd)))
+        # migrate old single "modifiers" key into family-specific keys
+        old_mods = rc.get("modifiers")
+        if isinstance(old_mods, dict):
+            for key in (set(DEFAULT_MODIFIERS) | set(DEFAULT_COLOSSAL_MODIFIERS)):
+                if isinstance(old_mods.get(key), bool):
+                    # put into all three family keys (best effort migration)
+                    for fk in ("modifiers_missions", "modifiers_female", "modifiers_colossal"):
+                        settings["reconnect"].setdefault(fk, {})
+                        settings["reconnect"][fk][key] = old_mods[key]
+        for fk in ("modifiers_missions", "modifiers_female", "modifiers_colossal"):
+            saved_mods = rc.get(fk)
+            if isinstance(saved_mods, dict):
+                allowed = set(DEFAULT_MODIFIERS) if fk != "modifiers_colossal" else set(DEFAULT_COLOSSAL_MODIFIERS)
+                settings["reconnect"].setdefault(fk, {})
+                for key in allowed:
+                    if isinstance(saved_mods.get(key), bool):
+                        settings["reconnect"][fk][key] = saved_mods[key]
+        vip = rc.get("vip")
+        if isinstance(vip, dict):
+            if isinstance(vip.get("code"), str):
+                settings["reconnect"]["vip"]["code"] = vip["code"].strip()
+            if isinstance(vip.get("server_owner"), bool):
+                settings["reconnect"]["vip"]["server_owner"] = vip["server_owner"]
+            if vip.get("enabled") is True:
+                settings["reconnect"]["vip"]["enabled"] = True   # validate_reconnect_flags() checks it
+        if rc.get("enabled") is True:
+            settings["reconnect"]["enabled"] = True    # validate_reconnect_flags() checks it
+    if isinstance(saved, dict) and saved.get("config_section") in CONFIG_SECTIONS:
         settings["config_section"] = saved["config_section"]
-    if isinstance(saved.get("always_on_top"), bool):
+    if isinstance(saved, dict) and isinstance(saved.get("always_on_top"), bool):
         settings["always_on_top"] = saved["always_on_top"]
     if saved.get("mini_pos") in MINI_POS_OPTIONS:
         settings["mini_pos"] = saved["mini_pos"]
@@ -1047,8 +1430,17 @@ def load_settings(saved):
         settings["compact_ui"] = saved["compact_ui"]
     elif isinstance(saved.get("legacy_ui"), bool):       # the first name of this switch (inverted)
         settings["compact_ui"] = not saved["legacy_ui"]
-    if isinstance(saved.get("fix_loot"), bool):
-        settings["fix_loot"] = saved["fix_loot"]
+    if isinstance(saved.get("show_conf"), bool):
+        settings["show_conf"] = saved["show_conf"]
+    ic = saved.get("image_conf")
+    if isinstance(ic, dict):
+        settings["image_conf"] = {str(k): round(float(min(IMAGE_CONF_MAX, max(IMAGE_CONF_MIN, v))), 2)
+                                  for k, v in ic.items()
+                                  if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    if isinstance(saved.get("animations"), bool):
+        settings["animations"] = saved["animations"]
+    if isinstance(saved.get("less_windows"), bool):
+        settings["less_windows"] = saved["less_windows"]
     mon = saved.get("monitor")
     if isinstance(mon, int) and not isinstance(mon, bool) and 1 <= mon <= 16:
         settings["monitor"] = mon
@@ -1075,6 +1467,7 @@ def apply_timings(tm):
             val = clean_cfg_value(spec, sv.get(spec[0]))
             if val is not None:
                 settings["timings"].setdefault(section, {})[spec[0]] = val
+    share_chest_spots()
 
 
 def mission_timeout():
@@ -1111,11 +1504,118 @@ def macro_monitor_rect(owner=None):
         return 0, 0, 1920, 1080
 
 
-FAILSAFE_DEFAULT_Y = 0.80    # default failsafe click: middle of the X axis, this fraction down the Y axis
+FAILSAFE_DEFAULT_Y = 0.83    # default failsafe click: middle of the X axis, this fraction down the Y axis
+
+
+def reconnect_macro_tab():
+    """Which of the three macro tabs the selected macro needs: Colossal Raid for Colossal Raid, Female Raid for a raid macro, else Missions."""
+    if settings["family"] == "Colossal Raid":
+        return "Colossal Raid"
+    return "Female Raid" if family_is_raid(settings["family"]) else "Missions"
+
+
+def reconnect_vip_settings():
+    """The Join VIP server settings (always a full dict, even for an old settings file)."""
+    vip = dict(DEFAULT_VIP)
+    try:
+        saved = settings["reconnect"].get("vip", {})
+        vip["enabled"] = bool(saved.get("enabled", False))
+        vip["code"] = str(saved.get("code", "") or "").strip()
+        vip["server_owner"] = bool(saved.get("server_owner", False))
+    except Exception:  # noqa: BLE001
+        pass
+    return vip
+
+
+def reconnect_vip_enabled():
+    return bool(reconnect_vip_settings()["enabled"])
+
+
+def reconnect_vip_missing():
+    """What Join VIP server still needs (names; empty = ready), whether or not it is switched on."""
+    spots = settings["reconnect"]["spots"]
+    missing = [f"Join VIP server > {name}" for key, name in RECONNECT_VIP_SPOTS if spots.get(key) is None]
+    vip = reconnect_vip_settings()
+    if not vip["code"] and not vip["server_owner"]:     # the server owner has no code to paste
+        missing.append("Join VIP server > code")
+    return missing
+
+
+def reconnect_tab_spots(tab):
+    """The coordinates a tab needs: Click play is not needed while Join VIP server is on."""
+    spots = RECONNECT_TAB_SPOTS[tab]
+    if reconnect_vip_enabled():
+        spots = tuple(sp for sp in spots if sp[0] != RECONNECT_VIP_REPLACES)
+    return spots
+
+
+def reconnect_missing():
+    """What Reconnect still needs before it can be turned on (a list of names, empty = ready).
+    Every required setting of the Reconnect window is checked here: the Disconnect Image, the Select
+    and Play pictures and all 8 coordinates of the tab (Missions or Female Raid) of the macro that is selected - the 4 shared ones
+    plus that tab's own 4."""
+    missing = []
+    if not override_path(RECONNECT_IMAGE_FILE):
+        missing.append("Disconnect Image")
+    for kind, filename in RECONNECT_IMAGE_FILES.items():
+        if not override_path(filename):
+            missing.append(RECONNECT_IMAGE_NAMES[kind] + " Image")
+    spots = settings["reconnect"]["spots"]
+    tab = reconnect_macro_tab()
+    shared = {k for k, _n in RECONNECT_SHARED_SPOTS}
+    for key, name in reconnect_tab_spots(tab):
+        if spots.get(key) is None:
+            missing.append(name if key in shared else f"{tab} > {name}")
+    if reconnect_vip_enabled():
+        missing.extend(reconnect_vip_missing())
+    return missing
+
+
+def reconnect_click_delay():
+    """Seconds between the Reconnect clicks (Click delay in the Reconnect window)."""
+    try:
+        return float(settings["reconnect"].get("click_delay", RECONNECT_CLICK_DELAY))
+    except (TypeError, ValueError):
+        return float(RECONNECT_CLICK_DELAY)
+
+
+def reconnect_play_delay():
+    """Seconds between Create and Play (Play delay in the Reconnect window)."""
+    try:
+        return float(settings["reconnect"].get("play_delay", RECONNECT_PLAY_DELAY))
+    except (TypeError, ValueError):
+        return float(RECONNECT_PLAY_DELAY)
+
+
+def reconnect_steps():
+    """The clicks after a rejoin, in order: [(label, (x, y), picture, spot key), ...] - the 4 shared
+    coordinates, then the tab's own: Click missions / Click Raids, then 3 more. `picture` is
+    "select" / "play" when the click waits for that picture to show, else None."""
+    spots = settings["reconnect"]["spots"]
+    tab = reconnect_macro_tab()
+    shared = {k for k, _n in RECONNECT_SHARED_SPOTS}
+    steps = []
+    vip = reconnect_vip_enabled()
+    for key, name in RECONNECT_TAB_SPOTS[tab]:
+        if vip and key == RECONNECT_VIP_REPLACES:
+            # Join VIP server replaces the Click play click: Click Codes, VIP server, then the code
+            for vkey, vname in RECONNECT_VIP_SPOTS:
+                vxy = spots.get(vkey)
+                if vxy:
+                    steps.append((vname if vkey != "vip_click_codes" else "Click Codes",
+                                  (vxy[0], vxy[1]), None, vkey))
+            if not reconnect_vip_settings()["server_owner"]:      # Server owner: no code is pasted
+                steps.append(("Paste VIP code + Enter", (0, 0), None, RECONNECT_VIP_CODE_KEY))
+            continue
+        xy = spots.get(key)
+        if xy:
+            steps.append((name if key in shared else f"{tab} > {name}", (xy[0], xy[1]),
+                          RECONNECT_STEP_GATES.get(key), key))
+    return steps
 
 
 def failsafe_default_point():
-    """The failsafe click when no spot is picked: centre of the X axis, 80% down the Y axis."""
+    """The failsafe click when no spot is picked: centre of the X axis, 83% down the Y axis."""
     return (_monitor["left"] + _monitor["width"] // 2,
             _monitor["top"] + int(_monitor["height"] * FAILSAFE_DEFAULT_Y))
 
@@ -1197,6 +1697,1138 @@ def to_game_key(name, keypad=False):
     if known is not None and n not in known:
         return None
     return n
+
+
+# --------------------------- custom macros (.ymir) -------------------------
+# Settings > Configs > "+" : your own macro, written as a pseudo-script or recorded. Every macro is
+# ONE plain text file in Documents\Ymir Macro\Custom-Macros, so sharing it = sending the file
+# (drop a received .ymir into that folder and it shows up in the dropdown).
+CUSTOM_FOLDER = "Custom-Macros"
+MACRO_EXT = ".ymir"
+CUSTOM_PREFIX = "custom:"          # settings["family"] of a custom macro = "custom:<file name>"
+CUSTOM_STEP_NAMES = ["Running macro", "Waiting for retry"]
+CUSTOM_BADGE_COLORS = (("#14b8a6", "#04201d"), ("#a855f7", "#ffffff"), ("#f97316", "#1c0a00"),
+                       ("#ec4899", "#ffffff"), ("#22c55e", "#052e12"), ("#0ea5e9", "#021824"))
+MACRO_HEADER_RE = re.compile(r"^(name|author|description|version|type)\s*:\s*(.*)$", re.I)
+# "type: ..." tells the macro what a run of this script IS, so the counters stay honest:
+#   mission  - every run is one mission: counted in Missions, Completed / Failed, Discord embeds
+#   raid     - every run is one raid: counted in Raids / Vessels / the raid's Completed / Failed (like
+#              the Female Raid config), and the start is the skip button / raid_start.png
+MACRO_TYPES = {
+    "mission": "counts every run as a mission (default)",
+    "raid": "counts every run as a raid (Raids, Vessels, raid Completed / Failed)",
+}
+# "utility" was the old name of "raid" (it and its aliases still work in older macros)
+MACRO_TYPE_ALIASES = {"missions": "mission", "raids": "raid", "utility": "raid", "none": "raid",
+                      "other": "raid", "loop": "raid", "afk": "raid", "farm": "raid"}
+# functions a macro can call (with or without the brackets):  retry()  trackloot()  openchest() ...
+MACRO_FUNCS = ("retry", "trackloot", "openchest", "addwin", "addlose", "addmission", "addraid")
+MACRO_CALL_RE = re.compile(r"^([A-Za-z_]+)\s*\(\s*\)$")
+DEFAULT_MACRO_TYPE = "mission"             # a macro without a type: line behaves like it always did
+MACRO_MAX_SECONDS = 3600.0
+MACRO_MAX_DEPTH = 6                 # repeat / if inside repeat / if inside ...
+MACRO_IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp")   # pictures a macro can look for (find / imgclick)
+MACRO_INDENT = "    "                # one level of indentation (optional in a script, ignored when running)
+IMAGE_CONF_MIN, IMAGE_CONF_MAX = 0.30, 0.99   # Fix image detection > Confidence sliders
+CUSTOM_IMG_THRESHOLD = 0.85         # how well a macro picture has to match to count as seen
+_custom_held = set()                # keys a macro has pressed with "down" and not released yet
+
+
+def custom_dir():
+    """Documents\\Ymir Macro\\Custom-Macros - created if it doesn't exist yet."""
+    path = os.path.join(data_dir(), CUSTOM_FOLDER)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        pass
+    return path
+
+
+FILE_PROGID = "Ymir.Macro"      # the Windows file type .ymir is attached to
+
+
+def register_ymir_file_type():
+    """Windows: give every .ymir file its own icon in Explorer (the lambda, FILE_ICON_FILE).
+    Written under HKEY_CURRENT_USER, so no admin rights are needed, and only when something is
+    different, so a normal start touches nothing. The icon is copied into Documents\\Ymir Macro first:
+    a one-file .exe unpacks itself into a temp folder that is deleted again, and the registry has to
+    point at a file that stays. Double-clicking a .ymir is not changed (no open command is set).
+    Never raises - a missing icon or a locked registry just means the files keep the plain icon."""
+    if not IS_WIN:
+        return
+    try:
+        import filecmp
+        import winreg
+        src = asset_path(FILE_ICON_FILE)
+        if not os.path.isfile(src):
+            return
+        icon = os.path.join(data_dir(), FILE_ICON_FILE)
+        try:
+            if not os.path.isfile(icon) or not filecmp.cmp(src, icon, shallow=False):
+                shutil.copyfile(src, icon)
+        except OSError:
+            icon = src                          # can't copy it: point at the bundled one
+        changed = False
+
+        def put(path, name, value):
+            nonlocal changed
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0,
+                                    winreg.KEY_READ | winreg.KEY_WRITE) as key:
+                try:
+                    if winreg.QueryValueEx(key, name)[0] == value:
+                        return
+                except OSError:
+                    pass
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+                changed = True
+
+        classes = "Software\\Classes\\"
+        put(classes + MACRO_EXT, "", FILE_PROGID)
+        put(classes + MACRO_EXT, "Content Type", "text/plain")      # a .ymir is plain text
+        put(classes + MACRO_EXT, "PerceivedType", "text")
+        put(classes + FILE_PROGID, "", "Ymir macro")                # the "Type" column in Explorer
+        put(classes + FILE_PROGID + "\\DefaultIcon", "", icon + ",0")
+        if changed:                             # tell Explorer, so the icon shows without a restart
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)   # SHCNE_ASSOCCHANGED
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def is_custom(key):
+    return isinstance(key, str) and key.startswith(CUSTOM_PREFIX)
+
+
+def custom_filename(key):
+    return key[len(CUSTOM_PREFIX):] if is_custom(key) else str(key)
+
+
+def custom_path(key):
+    """Full path of a macro; basename() so a hand-edited setting can never leave the folder."""
+    return os.path.join(custom_dir(), os.path.basename(custom_filename(key)))
+
+
+def family_valid(key):
+    """A built-in config, or a custom macro whose file is still there."""
+    if key in FAMILIES:
+        return True
+    return is_custom(key) and os.path.isfile(custom_path(key))
+
+
+def safe_macro_filename(name):
+    base = re.sub(r"[^\w\- ]+", "", name, flags=re.UNICODE).strip().replace(" ", "_")[:60]
+    return (base or "macro") + MACRO_EXT
+
+
+def custom_badge(name):
+    letter = next((ch for ch in name if ch.isalnum()), "?").upper()
+    bg, fg = CUSTOM_BADGE_COLORS[sum(name.encode("utf-8")) % len(CUSTOM_BADGE_COLORS)]
+    return (letter, bg, fg)
+
+
+_custom_list_cache = {"sig": None, "found": []}
+
+
+def list_custom_macros():
+    """[(key, display name, file name)] of every .ymir in the Custom-Macros folder. The headers are
+    only read again when a file was added, removed or changed."""
+    try:
+        folder = custom_dir()
+        files = sorted(os.listdir(folder), key=str.lower)
+        sig = []
+        for fname in files:
+            if fname.lower().endswith(MACRO_EXT):
+                try:
+                    sig.append((fname, os.path.getmtime(os.path.join(folder, fname))))
+                except OSError:
+                    sig.append((fname, 0))
+        sig = tuple(sig)
+    except OSError:
+        return []
+    if _custom_list_cache["sig"] == sig:
+        return list(_custom_list_cache["found"])
+    found = _read_custom_macros(files)
+    _custom_list_cache["sig"], _custom_list_cache["found"] = sig, found
+    return list(found)
+
+
+def _read_custom_macros(files):
+    found = []
+    for fname in files:
+        if not fname.lower().endswith(MACRO_EXT):
+            continue
+        name = os.path.splitext(fname)[0]
+        try:
+            with open(os.path.join(custom_dir(), fname), "r", encoding="utf-8-sig") as fh:
+                for i, line in enumerate(fh):
+                    m = MACRO_HEADER_RE.match(line.strip())
+                    if m and m.group(1).lower() == "name" and m.group(2).strip():
+                        name = m.group(2).strip()
+                        break
+                    if i > 40:
+                        break
+        except (OSError, UnicodeDecodeError):
+            continue
+        found.append((CUSTOM_PREFIX + fname, name, fname))
+    return found
+
+
+def normalize_macro_type(word):
+    """'Mission' / 'raid' ... -> 'mission' | 'raid'. None when it is not a known type."""
+    w = (word or "").strip().lower()
+    w = MACRO_TYPE_ALIASES.get(w, w)
+    return w if w in MACRO_TYPES else None
+
+
+_macro_type_cache = {}      # file name -> (mtime, type)
+
+
+def custom_macro_type(key):
+    """The type: of a custom macro ('mission' when the line is missing or unknown)."""
+    path = custom_path(key)
+    try:
+        stamp = os.path.getmtime(path)
+    except OSError:
+        return DEFAULT_MACRO_TYPE
+    hit = _macro_type_cache.get(path)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    kind = DEFAULT_MACRO_TYPE
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            for i, line in enumerate(fh):
+                m = MACRO_HEADER_RE.match(_strip_macro_comment(line))
+                if m and m.group(1).lower() == "type":
+                    kind = normalize_macro_type(m.group(2)) or DEFAULT_MACRO_TYPE
+                    break
+                if i > 40:
+                    break
+    except (OSError, UnicodeDecodeError):
+        pass
+    _macro_type_cache[path] = (stamp, kind)
+    return kind
+
+
+def family_is_raid(fam):
+    """A built-in raid (Female / Colossal), or a custom macro of type: raid - they count raids /
+    vessels, not missions."""
+    return fam in BUILTIN_RAIDS or (is_custom(fam) and custom_macro_type(fam) == "raid")
+
+
+def raid_timing_section():
+    """Whose chest / finish timings to use. Colossal Raid keeps its own; Female Raid and a custom
+    macro's openchest() use the Female Raid ones."""
+    return "Colossal Raid" if settings["family"] == "Colossal Raid" else "Female Raid"
+
+
+def raid_counting():
+    """family_is_raid() of the config that is picked now."""
+    return family_is_raid(settings["family"])
+
+
+_macro_chest_cache = {}      # path -> (mtime, uses openchest)
+
+
+def custom_uses_chest(key):
+    """Does that custom macro call openchest()? (Then Settings > Configs shows the chest spots.)"""
+    path = custom_path(key)
+    try:
+        stamp = os.path.getmtime(path)
+    except OSError:
+        return False
+    hit = _macro_chest_cache.get(path)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    uses = False
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            uses = any(re.match(r"openchest\b", _strip_macro_comment(line), re.I) for line in fh)
+    except (OSError, UnicodeDecodeError):
+        pass
+    _macro_chest_cache[path] = (stamp, uses)
+    return uses
+
+
+def family_items():
+    """Everything the config dropdown lists: the built-in configs, then the custom macros."""
+    items = [(f, FAMILY_LABELS[f], FAMILY_BADGES[f], FAMILY_TAGS.get(f)) for f in FAMILIES]
+    for key, name, _fname in list_custom_macros():
+        items.append((key, name, custom_badge(name), "Raid" if custom_macro_type(key) == "raid" else None))
+    return items
+
+
+# ----- the pseudo-script: parsing -----
+class MacroSyntaxError(Exception):
+    pass
+
+
+def resolve_macro_key(word):
+    """A key word of a script -> what pydirectinput presses (None = unknown key).
+    ability2..ability5 / dash / strafe / strafe_d / grab are YOUR keybinds from Settings, so a
+    shared macro uses the keys of whoever runs it."""
+    n = word.strip().lower()
+    if n in GAME_BINDS:
+        return settings["keybinds"].get(n)
+    key = to_game_key(n)
+    if key is None and "_" in n:
+        key = to_game_key(n.replace("_", " "))
+    return key
+
+
+def normalize_image_name(word):
+    """What a script wrote after find / imgclick -> the file name in asset_override ('retry' and
+    'retry.png' both give 'retry.png'). None when it can't be a picture there (folders, odd names)."""
+    w = (word or "").strip()
+    if (not w or w.startswith(".") or "/" in w or "\\" in w
+            or not re.fullmatch(r"[\w\-.]+", w, re.UNICODE)):
+        return None
+    if not w.lower().endswith(MACRO_IMG_EXTS):
+        w += ".png"
+    return w
+
+
+def safe_image_name(name):
+    """A name typed in a dialog -> a file name a script can use (no spaces / folders)."""
+    base = os.path.basename((name or "").replace("\\", "/"))
+    stem, ext = os.path.splitext(base)
+    stem = re.sub(r"[^\w\-]+", "_", stem, flags=re.UNICODE).strip("_")[:50]
+    if not stem:
+        return None
+    ext = ext.lower()
+    return stem + (ext if ext in MACRO_IMG_EXTS else ".png")
+
+
+def image_exists(name):
+    """Is there a picture of that name - the user's own (asset_override) or a built-in one?"""
+    return bool(override_path(name) or os.path.isfile(asset_path(name)))
+
+
+def _parse_condition(words):
+    """The words after 'if' -> a condition tree:
+    ('find', picture) | ('not', cond) | ('and', a, b) | ('or', a, b)   (and binds tighter than or)"""
+    usage = "if find IMAGE.png   (also: not find ..., and, or)"
+    pos = [0]
+
+    def peek():
+        return words[pos[0]].lower() if pos[0] < len(words) else None
+
+    def take():
+        pos[0] += 1
+        return words[pos[0] - 1]
+
+    def atom():
+        w = peek()
+        if w is None:
+            raise MacroSyntaxError(f"the condition is not finished - use: {usage}")
+        if w == "not":
+            take()
+            return ("not", atom())
+        if w == "find":
+            take()
+            if peek() is None:
+                raise MacroSyntaxError("'find' needs a picture, like: find retry.png")
+            raw = take()
+            img = normalize_image_name(raw)
+            if img is None:
+                raise MacroSyntaxError(f"'{raw}' is not a picture file name (use a name like "
+                                       "retry.png - no spaces, no folders)")
+            return ("find", img)
+        raise MacroSyntaxError(f"unknown condition '{words[pos[0]]}' - use: {usage}")
+
+    def conj():
+        node = atom()
+        while peek() == "and":
+            take()
+            node = ("and", node, atom())
+        return node
+
+    def disj():
+        node = conj()
+        while peek() == "or":
+            take()
+            node = ("or", node, conj())
+        return node
+
+    node = disj()
+    if pos[0] < len(words):
+        raise MacroSyntaxError(f"unexpected '{words[pos[0]]}' in the condition - use: {usage}")
+    return node
+
+
+def macro_node_images(nodes):
+    """Every picture name a parsed script looks for (find / imgclick), sorted."""
+    out = set()
+
+    def conds(c):
+        if c is None:
+            return
+        if c[0] == "find":
+            out.add(c[1])
+        elif c[0] == "not":
+            conds(c[1])
+        else:
+            conds(c[1])
+            conds(c[2])
+
+    def walk(ns):
+        for n in ns:
+            if n[0] == "imgclick":
+                out.add(n[1])
+            elif n[0] == "if":
+                conds(n[1])
+                walk(n[2])
+                walk(n[3])
+            elif n[0] == "repeat":
+                walk(n[2])
+    walk(nodes)
+    return sorted(out, key=str.lower)
+
+
+def macro_image_usage():
+    """{picture name: [names of the macros that use it]} over every .ymir in Custom-Macros. Anyone
+    who gets a macro sees its pictures listed in Fix image detection > Macros (their own copy of
+    each picture goes in asset_override, with the same name)."""
+    used = {}
+    for key, name, _fname in list_custom_macros():
+        try:
+            with open(custom_path(key), "r", encoding="utf-8-sig") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for raw in text.splitlines():
+            words = _strip_macro_comment(raw).split()
+            if not words:
+                continue
+            found = []
+            if words[0].lower() == "imgclick" and len(words) > 1:
+                found.append(words[1])
+            found += [words[i + 1] for i, w in enumerate(words[:-1]) if w.lower() == "find"]
+            for w in found:
+                img = normalize_image_name(w)
+                if img and name not in used.setdefault(img, []):
+                    used[img].append(name)
+    return used
+
+
+def macro_picture_list():
+    """[(file name, [macros that use it])] for the Macros tab of Fix image detection: every picture
+    a macro looks for, plus every picture the user dropped into asset_override that isn't one of
+    the macro's own (those are on the UI / Loot tabs)."""
+    builtin = {f for _label, f in ASSET_LIST}
+    used = macro_image_usage()
+    names = set(used)
+    try:
+        for f in os.listdir(override_dir()):
+            if f.lower().endswith(MACRO_IMG_EXTS) and os.path.isfile(os.path.join(override_dir(), f)):
+                names.add(f)
+    except OSError:
+        pass
+    names -= builtin
+    return [(n, used.get(n, [])) for n in sorted(names, key=str.lower)]
+
+
+def _macro_num(word, what, lo=0.0, hi=MACRO_MAX_SECONDS):
+    try:
+        v = float(word)
+    except ValueError:
+        raise MacroSyntaxError(f"'{word}' is not a number ({what})")
+    if not (lo <= v <= hi):
+        raise MacroSyntaxError(f"{what} must be between {lo:g} and {hi:g}")
+    return v
+
+
+def _macro_int(word, what, lo=-20000, hi=20000):
+    try:
+        v = int(word)
+    except ValueError:
+        raise MacroSyntaxError(f"'{word}' is not a whole number ({what})")
+    if not (lo <= v <= hi):
+        raise MacroSyntaxError(f"{what} must be between {lo} and {hi}")
+    return v
+
+
+def _macro_key(word):
+    key = resolve_macro_key(word)
+    if not key:
+        raise MacroSyntaxError(f"unknown key '{word}'")
+    return key
+
+
+STRAFE_WORDS = {"left": "strafe", "l": "strafe", "right": "strafe_d", "r": "strafe_d"}
+
+
+def _strafe_key(word):
+    """'left' / 'right' -> your Strafe A / Strafe D keybind. Anything else is read as a key (a, d ...)."""
+    bind = STRAFE_WORDS.get(word.strip().lower())
+    return resolve_macro_key(bind) if bind else resolve_macro_key(word)
+
+
+def _macro_args(cmd, args, lo, hi, usage):
+    if not (lo <= len(args) <= hi):
+        raise MacroSyntaxError(f"'{cmd}' needs: {usage}")
+
+
+def _strip_macro_comment(s):
+    s = s.strip()
+    if s.startswith("#") or s.startswith("//"):
+        return ""
+    return re.split(r"\s+(?:#|//)", s, maxsplit=1)[0].strip()
+
+
+def _parse_macro_command(cmd, args, line):
+    """One line -> a node tuple (op, ...)."""
+    if cmd in ("press", "tap"):
+        _macro_args(cmd, args, 1, 1, "press KEY")
+        return ("press", _macro_key(args[0]))
+    if cmd in ("doubletap", "dtap"):
+        _macro_args(cmd, args, 1, 1, "doubletap KEY")
+        return ("doubletap", _macro_key(args[0]))
+    if cmd == "down":
+        _macro_args(cmd, args, 1, 1, "down KEY")
+        return ("down", _macro_key(args[0]))
+    if cmd == "up":
+        _macro_args(cmd, args, 1, 1, "up KEY")
+        return ("up", _macro_key(args[0]))
+    if cmd == "hold":
+        _macro_args(cmd, args, 2, 2, "hold KEY SECONDS")
+        return ("hold", _macro_key(args[0]), _macro_num(args[1], "seconds"))
+    if cmd in ("wait", "sleep"):
+        _macro_args(cmd, args, 1, 1, "wait SECONDS   (or a random one: wait 0.5-1.2)")
+        word = args[0]
+        if "-" in word[1:]:
+            a, b = word.split("-", 1)
+            lo, hi = _macro_num(a, "seconds"), _macro_num(b, "seconds")
+            if hi < lo:
+                raise MacroSyntaxError("in 'wait A-B' the second number must not be smaller")
+            return ("wait", lo, hi)
+        v = _macro_num(word, "seconds")
+        return ("wait", v, v)
+    if cmd == "strafe":
+        usage = "strafe left|right|KEY [SECONDS] [GAP]   (no SECONDS = one strafe)"
+        _macro_args(cmd, args, 1, 3, usage)
+        key = _strafe_key(args[0])
+        if not key:
+            raise MacroSyntaxError(f"'{args[0]}' is not a strafe direction - use left, right or a key like a / d")
+        secs = _macro_num(args[1], "seconds") if len(args) >= 2 else 0.0
+        gap = _macro_num(args[2], "gap", 0.0, 60) if len(args) == 3 else None
+        return ("strafe", key, secs, gap, args[0].lower())
+    if cmd == "strafefor":
+        usage = "strafefor SECONDS [left|right|KEY] [GAP]   (default direction: left = your Strafe A keybind)"
+        _macro_args(cmd, args, 1, 3, usage)
+        word = args[1] if len(args) >= 2 else "left"
+        key = _strafe_key(word)
+        if not key:
+            raise MacroSyntaxError(f"'{word}' is not a strafe direction - use left, right or a key like a / d")
+        gap = _macro_num(args[2], "gap", 0.0, 60) if len(args) == 3 else None
+        return ("strafefor", key, _macro_num(args[0], "seconds"), gap, word.lower())
+    if cmd == "lookdown":
+        _macro_args(cmd, args, 0, 2, "lookdown [SECONDS] [PIXELS]   (default: 2 seconds, 15 pixels per step)")
+        secs = _macro_num(args[0], "seconds", 0.0, 20.0) if args else None
+        pix = _macro_int(args[1], "pixels per step", 1, 200) if len(args) == 2 else None
+        return ("lookdown", secs, pix)
+    if cmd == "dashfor":
+        _macro_args(cmd, args, 1, 2, "dashfor SECONDS [KEY]   (KEY defaults to your Dash keybind)")
+        key = _macro_key(args[1] if len(args) == 2 else "dash")
+        return ("dashfor", key, _macro_num(args[0], "seconds"))
+    if cmd == "spam":
+        _macro_args(cmd, args, 2, 3, "spam KEY SECONDS [GAP]")
+        gap = _macro_num(args[2], "gap", 0.02, 60) if len(args) == 3 else 0.1
+        return ("spam", _macro_key(args[0]), _macro_num(args[1], "seconds"), gap, args[0].lower())
+    if cmd == "click":
+        button = "left"
+        rest = list(args)
+        if rest and rest[-1].lower() in ("left", "right"):
+            button = rest.pop().lower()
+        if len(rest) not in (0, 2):
+            raise MacroSyntaxError("'click' needs: click   or   click X Y   (+ left / right)")
+        if rest:
+            return ("click", _macro_int(rest[0], "X", 0), _macro_int(rest[1], "Y", 0), button)
+        return ("click", None, None, button)
+    if cmd == "move":
+        _macro_args(cmd, args, 2, 2, "move X Y")
+        return ("move", _macro_int(args[0], "X", 0), _macro_int(args[1], "Y", 0))
+    if cmd == "moverel":
+        _macro_args(cmd, args, 2, 2, "moverel DX DY")
+        return ("moverel", _macro_int(args[0], "DX"), _macro_int(args[1], "DY"))
+    if cmd == "imgclick":
+        usage = "imgclick IMAGE.png [SECONDS] [right]   (SECONDS = keep looking for it that long)"
+        rest = list(args)
+        button = "left"
+        if rest and rest[-1].lower() in ("left", "right"):
+            button = rest.pop().lower()
+        if not 1 <= len(rest) <= 2:
+            raise MacroSyntaxError(f"'imgclick' needs: {usage}")
+        img = normalize_image_name(rest[0])
+        if img is None:
+            raise MacroSyntaxError(f"'{rest[0]}' is not a picture file name (use a name like "
+                                   "retry.png - no spaces, no folders)")
+        secs = _macro_num(rest[1], "seconds") if len(rest) == 2 else 0.0
+        return ("imgclick", img, secs, button)
+    if cmd in MACRO_FUNCS:
+        _macro_args(cmd, args, 0, 0, f"{cmd}()")
+        return (cmd,)
+    if cmd == "find":
+        raise MacroSyntaxError("'find' only works inside a condition, like:  if find retry.png")
+    if cmd in ("log", "status"):
+        text = line.split(None, 1)[1] if len(args) else ""
+        return (cmd, text)
+    raise MacroSyntaxError(f"unknown command '{cmd}'")
+
+
+def parse_macro(text):
+    """Pseudo-script text -> (meta dict, program, errors).
+    program = list of nodes. A repeat node is ("repeat", count or None, [nodes], line); an if node is
+    ("if", condition, [nodes when true], [nodes when false], line).
+    errors = [(line number, message)] - empty when the script is fine.
+    Indentation is optional: only the words on a line matter, never the spaces before them."""
+    meta, errors = {}, []
+    root = []
+    stack = [(root, 0, "root", None)]   # (list the next node goes into, line that opened it, kind, node)
+    for no, raw in enumerate(text.splitlines(), 1):
+        line = _strip_macro_comment(raw)
+        if not line:
+            continue
+        m = MACRO_HEADER_RE.match(line)
+        if m:
+            field, value = m.group(1).lower(), m.group(2).strip()
+            if field == "type":
+                kind = normalize_macro_type(value)
+                if kind is None:
+                    errors.append((no, f"unknown type '{value}' - use: " + ", ".join(MACRO_TYPES)))
+                else:
+                    value = kind
+            meta[field] = value
+            continue
+        parts = line.split()
+        call = MACRO_CALL_RE.match(line)            # retry()  /  addwin ( )
+        if call:
+            cmd, args = call.group(1).lower(), []
+        else:
+            cmd, args = parts[0].lower(), parts[1:]
+        try:
+            if cmd == "repeat":
+                _macro_args(cmd, args, 0, 1, "repeat [TIMES]  ...  end")
+                times = _macro_int(args[0], "times", 1, 100000) if args else None
+                if len(stack) > MACRO_MAX_DEPTH:
+                    raise MacroSyntaxError(f"blocks are nested more than {MACRO_MAX_DEPTH} deep")
+                node = ("repeat", times, [], no)
+                stack[-1][0].append(node)
+                stack.append((node[2], no, "repeat", node))
+            elif cmd == "if":
+                err = None
+                try:
+                    cond = _parse_condition(args)
+                except MacroSyntaxError as e:
+                    cond, err = None, e         # still opens a block, so its 'end' isn't a second error
+                if len(stack) > MACRO_MAX_DEPTH and err is None:
+                    err = MacroSyntaxError(f"blocks are nested more than {MACRO_MAX_DEPTH} deep")
+                node = ("if", cond, [], [], no)
+                stack[-1][0].append(node)
+                stack.append((node[2], no, "if", node))
+                if err is not None:
+                    raise err
+            elif cmd == "else":
+                _macro_args(cmd, args, 0, 0, "else   (on its own line)")
+                if stack[-1][2] == "else":
+                    raise MacroSyntaxError("this 'if' already has an 'else'")
+                if stack[-1][2] != "if":
+                    raise MacroSyntaxError("'else' without an 'if' above it")
+                _body, opened, _kind, node = stack[-1]
+                stack[-1] = (node[3], opened, "else", node)
+            elif cmd == "end":
+                _macro_args(cmd, args, 0, 0, "end   (on its own line)")
+                if len(stack) == 1:
+                    raise MacroSyntaxError("'end' without an 'if' or 'repeat' above it")
+                stack.pop()
+            else:
+                stack[-1][0].append(_parse_macro_command(cmd, args, line) + (no,))
+        except MacroSyntaxError as e:
+            errors.append((no, str(e)))
+    for _body, opened, kind, _node in stack[1:]:
+        errors.append((opened, f"'{'if' if kind == 'else' else kind}' is never closed with 'end'"))
+    return meta, root, sorted(errors)
+
+
+def count_macro_nodes(nodes):
+    total = 0
+    for n in nodes:
+        total += 1
+        if n[0] == "repeat":
+            total += count_macro_nodes(n[2])
+        elif n[0] == "if":
+            total += count_macro_nodes(n[2]) + count_macro_nodes(n[3])
+    return total
+
+
+# ----- the pseudo-script: running (inside the macro thread, so stop / pause / retry just work) -----
+def _macro_mouse_rel(dx, dy):
+    if IS_WIN:
+        ctypes.windll.user32.mouse_event(0x0001, int(dx), int(dy), 0, 0)   # MOUSEEVENTF_MOVE
+    else:
+        pydirectinput.moveRel(int(dx), int(dy), _pause=False)
+
+
+def _macro_click(x, y, button):
+    if x is not None:
+        pydirectinput.moveTo(x, y)
+        wait(0.08, scan=False)
+        pydirectinput.moveRel(1, 0)         # a real mouse move, same as the retry click
+        wait(0.05, scan=False)
+    pydirectinput.click(button=button)
+
+
+_macro_img_cache = {}      # picture name -> (stamp, template or None)
+_macro_img_warned = set()  # pictures already reported as missing (one log line each)
+
+
+def _macro_image(name):
+    """The picture a script looks for: the user's own copy in asset_override wins, else a built-in
+    one of that name in the image folder. Their picture is scaled to 1080p size like every other
+    (see load_template). Returns None - and says so once in the log - when there is none."""
+    mine = override_path(name)
+    try:
+        stamp = ("mine", os.path.getmtime(mine)) if mine else ("built", os.path.isfile(asset_path(name)))
+    except OSError:
+        stamp = ("mine", 0)
+    stamp += (round(_scale, 3),)
+    hit = _macro_img_cache.get(name)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    try:
+        tpl = load_template(name)
+    except FileNotFoundError:
+        tpl = None
+    _macro_img_cache[name] = (stamp, tpl)
+    if tpl is None and name not in _macro_img_warned:
+        _macro_img_warned.add(name)
+        log(f"Macro picture '{name}' not found - add it in Settings > Fix image detection > Macros "
+            "(until then 'find' says not seen)")
+    return tpl
+
+
+def _macro_find(name, screen):
+    """Match (cx, cy, score, w, h) of the picture on that screenshot, or None."""
+    tpl = _macro_image(name)
+    if tpl is None:
+        return None
+    return find_template(screen, tpl, image_conf(name, CUSTOM_IMG_THRESHOLD))
+
+
+def _macro_eval(cond, shot):
+    """True / False for a condition tree. `shot` = [screenshot or None]: taken the first time a
+    'find' needs it, so 'a and b' / 'a or b' look at one and the same picture of the screen."""
+    kind = cond[0]
+    if kind == "find":
+        if shot[0] is None:
+            shot[0] = grab_screen()
+        return _macro_find(cond[1], shot[0]) is not None
+    if kind == "not":
+        return not _macro_eval(cond[1], shot)
+    if kind == "and":
+        return _macro_eval(cond[1], shot) and _macro_eval(cond[2], shot)
+    return _macro_eval(cond[1], shot) or _macro_eval(cond[2], shot)
+
+
+def _macro_imgclick(name, seconds, button):
+    """Find the picture on screen and click its middle. With seconds > 0 keep looking that long
+    (stop / pause / the retry button keep working meanwhile); not found = skipped, the macro goes on."""
+    end = time.time() + seconds
+    while True:
+        tick()
+        hit = _macro_find(name, grab_screen())
+        if hit:
+            cx, cy, _score, tw, th = hit
+            jit = max(1, int(min(tw, th) * _scale)) // 6
+            x = _monitor["left"] + int(cx * _scale) + random.randint(-jit, jit)
+            y = _monitor["top"] + int(cy * _scale) + random.randint(-jit, jit)
+            detail(f"Clicking {name}")
+            _macro_click(x, y, button)
+            return True
+        left = end - time.time()
+        if left <= 0:
+            if seconds > 0:
+                log(f"imgclick: {name} not seen after {seconds:g}s - skipped")
+            else:
+                detail(f"{name} not on screen - skipped")
+            return False
+        detail(f"Looking for {name}... {left:.0f}s")
+        wait(min(0.15, left))
+
+
+def _macro_strafe(key, seconds, gap, label):
+    """One strafe = the key double-tapped (like a-a). With SECONDS: strafe again and again that long,
+    with the same random pause between strafes as the built-in configs (or your own GAP)."""
+    if seconds <= 0:
+        double_tap(key)
+        return
+    _macro_strafefor(key, seconds, gap, label)
+
+
+def _macro_strafefor(key, seconds, gap, label):
+    """The built-in strafe (the key double-tapped, like a-a) over and over for SECONDS, with the same
+    random pause between strafes as the built-in configs (Edit configs > Gap between strafes), or
+    your own GAP. It returns right after the last strafe: no pause is waited out at the end, so the
+    next line of the macro starts at once."""
+    end = time.time() + seconds
+    while True:
+        left = end - time.time()
+        if left <= 0:
+            return
+        detail(f"Strafing {label}... {left:.0f}s left")
+        double_tap(key)
+        pause = gap if gap is not None else random.uniform(*tv("Shiki", "strafe_gap"))
+        if end - time.time() <= pause:      # the next strafe would not fit: finish now
+            return
+        wait(pause)
+
+
+def macro_retry():
+    """retry(): do what every config does at the end of a mission - wait for the retry button. When
+    it shows up the normal retry handling takes over (result + loot, click, hands off, next
+    mission), so the lines below a retry() never run."""
+    set_step(1)
+    show("Waiting for retry", "retry() - waiting for the retry button")
+    log("Macro: retry() - waiting for the retry button")
+    while True:
+        wait(0.1)
+
+
+def macro_trackloot():
+    """trackloot(): look for the loot pictures on screen now and add what is seen to the loot
+    counters. The retry handling then doesn't count the same loot a second time."""
+    if not any(_loot_templates.values()):
+        log("trackloot(): no loot pictures loaded - nothing to look for (Settings > Fix image detection)")
+        return
+    show("Tracking loot", "Looking for the loot pictures")
+    found = {}
+    for quality, scan_time in (("normal", None), ("low", LOW_LOOT_SCAN_TIME)):
+        if not _loot_templates.get(quality):
+            continue
+        got, _result = scan_end_screen(quality, want_loot=True, want_result=False,
+                                       scan_time=scan_time)
+        found.update(got)
+        if found:
+            break
+    record_loot(found)
+    if found:
+        state["macro_loot"] = {**(state.get("macro_loot") or {}), **found}
+
+
+def macro_openchest():
+    """openchest(): the raid's chest part. Waits for the finish button, then opens chest 1 (and chest
+    2 when it is on) and clicks finish - the spots and click times are the Female Raid ones
+    (Settings > Configs > Chest locations / Edit configs)."""
+    if not _raid_templates.get("finish"):
+        log("openchest(): finish_button.png not found - add it in Settings > Configs > "
+            "Fix image detection")
+        return
+    log("openchest(): waiting for the finish button")
+    hit = None
+    while hit is None:
+        show("Opening chests", "Waiting for the finish button...")
+        hit = raid_wait_finish_button(30)
+    raid_finish(hit, phase=False)
+
+
+def macro_add_result(kind):
+    """addwin() / addlose(): one more Completed / Failed (the raid's for a raid macro). The
+    retry handling then doesn't read the result a second time."""
+    state["macro_result"] = kind
+    counters()[1][kind] += 1
+    log(f"Result: {kind.capitalize()} (added by the macro)")
+    push_stats()
+
+
+def macro_add_count(raid):
+    """addmission() / addraid(): one more in the Missions / Raids counter."""
+    (raid_stats if raid else stats)["missions"] += 1
+    log(f"{'Raid' if raid else 'Mission'} added by the macro")
+    push_stats()
+
+
+def run_macro_nodes(nodes):
+    for node in nodes:
+        op = node[0]
+        if op == "press":
+            tap(node[1])
+        elif op == "doubletap":
+            double_tap(node[1])
+        elif op == "down":
+            pydirectinput.keyDown(node[1])
+            _custom_held.add(node[1])
+        elif op == "up":
+            pydirectinput.keyUp(node[1])
+            _custom_held.discard(node[1])
+        elif op == "hold":
+            pydirectinput.keyDown(node[1])
+            try:
+                wait(node[2])
+            finally:
+                pydirectinput.keyUp(node[1])
+        elif op == "wait":
+            secs = random.uniform(node[1], node[2]) if node[2] > node[1] else node[1]
+            detail(f"Waiting {secs:.1f}s")
+            wait(secs)
+        elif op == "lookdown":
+            secs = LOOK_DOWN_TIME if node[1] is None else node[1]
+            pix = LOOK_DOWN_PIXELS if node[2] is None else node[2]
+            show("Looking down", "ctrl, mouse down, ctrl")
+            log(f"Macro: looking down ({secs:g}s, {pix}px per step)")
+            look_down(lambda: tick(scan_retry=False), secs, pix, settle=0)
+        elif op == "dashfor":
+            log(f"Macro: dashing for {node[2]:g}s")
+            spam_recorded_dash(node[1], node[2], tight=True)    # same held presses as the built-in configs
+        elif op == "spam":
+            spam_key_for(node[1], node[2], node[3], node[4])
+        elif op == "strafe":
+            _macro_strafe(node[1], node[2], node[3], node[4])
+        elif op == "strafefor":
+            log(f"Macro: strafing {node[4]} for {node[2]:g}s")
+            _macro_strafefor(node[1], node[2], node[3], node[4])
+        elif op == "click":
+            _macro_click(node[1], node[2], node[3])
+        elif op == "imgclick":
+            _macro_imgclick(node[1], node[2], node[3])
+        elif op == "if":
+            tick()                              # stop / pause / retry work even in a tight loop of ifs
+            run_macro_nodes(node[2] if _macro_eval(node[1], [None]) else node[3])
+        elif op == "retry":
+            macro_retry()
+        elif op == "trackloot":
+            macro_trackloot()
+        elif op == "openchest":
+            macro_openchest()
+        elif op == "addwin":
+            macro_add_result("completed")
+        elif op == "addlose":
+            macro_add_result("failed")
+        elif op == "addmission":
+            macro_add_count(False)
+        elif op == "addraid":
+            macro_add_count(True)
+        elif op == "move":
+            pydirectinput.moveTo(node[1], node[2])
+        elif op == "moverel":
+            _macro_mouse_rel(node[1], node[2])
+        elif op == "log":
+            log(node[1])
+        elif op == "status":
+            show(node[1])
+        elif op == "repeat":
+            if node[1] is None:             # no number: until the mission ends (the retry button)
+                while True:
+                    run_macro_nodes(node[2])
+                    wait(0.02)              # never a hot loop, even with an empty body
+            else:
+                for _ in range(node[1]):
+                    run_macro_nodes(node[2])
+
+
+def custom_routine():
+    """The mission of a custom macro: run the script once, then wait for the retry button like every
+    other config. Never returns normally (ends with RetryFound / stop)."""
+    key = settings["family"]
+    try:
+        with open(custom_path(key), "r", encoding="utf-8-sig") as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise RuntimeError(f"custom macro '{custom_filename(key)}' could not be read: {e}")
+    meta, program, errors = parse_macro(text)
+    title = meta.get("name") or os.path.splitext(custom_filename(key))[0]
+    if errors:
+        for no, msg in errors[:8]:
+            log(f"{title}: line {no}: {msg}")
+        raise RuntimeError(f"custom macro '{title}' has {len(errors)} error(s) - fix it in "
+                           "Settings > Configs (the Edit button next to the dropdown)")
+    _macro_img_cache.clear()
+    _macro_img_warned.clear()
+    set_step(0)
+    show(title, "Running your macro")
+    kind = normalize_macro_type(meta.get("type")) or DEFAULT_MACRO_TYPE
+    log(f"Custom macro '{title}': running  (type: {kind}"
+        + ("" if kind == "mission" else " - not counted as a mission") + ")")
+    try:
+        run_macro_nodes(program)
+        set_step(1)
+        show("Waiting for retry", f"'{title}' is finished")
+        log(f"Custom macro '{title}': finished - waiting for the retry button")
+        while True:
+            wait(0.1)
+    finally:
+        for k in list(_custom_held):        # a macro that pressed "down" and never "up"
+            try:
+                pydirectinput.keyUp(k)
+            except Exception:  # noqa: BLE001
+                pass
+        _custom_held.clear()
+
+
+# ----- recording -----
+def start_mouse_watch(on_click):
+    """Call on_click(x, y, 'left' | 'right') for every click anywhere on the screen.
+    Returns a function that stops watching, or None if clicks can't be watched on this system."""
+    if IS_WIN:
+        from ctypes import wintypes
+        stop = threading.Event()
+
+        def poll():
+            user32 = ctypes.windll.user32
+            pt = wintypes.POINT()
+            was = {0x01: False, 0x02: False}
+            while not stop.is_set():
+                for vk, name in ((0x01, "left"), (0x02, "right")):
+                    down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
+                    if down and not was[vk]:
+                        user32.GetCursorPos(ctypes.byref(pt))
+                        try:
+                            on_click(pt.x, pt.y, name)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    was[vk] = down
+                time.sleep(0.004)
+        threading.Thread(target=poll, daemon=True).start()
+        return stop.set
+    try:
+        from pynput import mouse as pm
+    except Exception:  # noqa: BLE001
+        return None
+
+    def on_c(x, y, button, pressed):
+        if pressed and button in (pm.Button.left, pm.Button.right):
+            on_click(int(x), int(y), "left" if button == pm.Button.left else "right")
+    lis = pm.Listener(on_click=on_c)
+    lis.daemon = True
+    lis.start()
+    return lis.stop
+
+
+class MacroRecorder:
+    """Records key presses and mouse clicks and turns them into pseudo-script lines.
+    Not recorded: mouse movement (camera turns) - add those with 'moverel'."""
+    MIN_WAIT = 0.02         # shorter gaps are not written
+    PRESS_MAX = 0.30        # a key held shorter than this becomes 'press', longer becomes 'hold'
+    PRESS_COST = 0.05       # what a 'press' takes while it runs (taken off the next 'wait')
+    CLICK_COST = 0.15
+
+    def __init__(self, use_binds=True):
+        self.use_binds = use_binds
+        self.events = []                # (seconds, "down" | "up" | "click", data)
+        self.t0 = None                  # None = not recording yet (countdown)
+        self.stop_requested = False
+        self.skipped = set()
+        self.ignore = None              # (x1, y1, x2, y2): clicks in here (the indicator) are not recorded
+        self.mouse_ok = False
+        self._down = set()
+        self._handles = []
+        self._mouse_stop = None
+
+    def start(self):
+        unregister_hotkeys()            # F8 / F6 / F7 must not run the macro while the player plays
+        self._handles = [keyboard.on_press(self._on_down), keyboard.on_release(self._on_up)]
+        self._mouse_stop = start_mouse_watch(self._on_click)
+        self.mouse_ok = self._mouse_stop is not None
+
+    def begin(self):
+        self.t0 = time.perf_counter()
+
+    def stop(self):
+        for h in self._handles:
+            try:
+                keyboard.unhook(h)
+            except (KeyError, ValueError):
+                pass
+        self._handles = []
+        if self._mouse_stop is not None:
+            try:
+                self._mouse_stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._mouse_stop = None
+        register_hotkeys()
+
+    def _now(self):
+        return time.perf_counter() - self.t0
+
+    def _on_down(self, e):
+        if self.t0 is None:
+            return
+        name = (e.name or "").lower()
+        if name == QUIT_KEY.lower():
+            self.stop_requested = True
+            return
+        if name in (START_KEY.lower(), PAUSE_KEY.lower()):
+            return
+        key = to_game_key(name, bool(getattr(e, "is_keypad", False)))
+        if key is None:
+            self.skipped.add(name)
+            return
+        if key in self._down:           # auto-repeat of a key that is held
+            return
+        self._down.add(key)
+        self.events.append((self._now(), "down", key))
+
+    def _on_up(self, e):
+        if self.t0 is None:
+            return
+        key = to_game_key((e.name or "").lower(), bool(getattr(e, "is_keypad", False)))
+        if key is None or key not in self._down:
+            return
+        self._down.discard(key)
+        self.events.append((self._now(), "up", key))
+
+    def _on_click(self, x, y, button):
+        if self.t0 is None:
+            return
+        r = self.ignore
+        if r and r[0] <= x <= r[2] and r[1] <= y <= r[3]:
+            return
+        self.events.append((self._now(), "click", (int(x), int(y), button)))
+
+    def _name(self, key):
+        """With 'use my keybind names' on, the key you bound to ability 2 is written as ability2."""
+        if self.use_binds:
+            for bind_id in GAME_BINDS:
+                if settings["keybinds"].get(bind_id) == key:
+                    return bind_id
+        return key
+
+    def to_lines(self):
+        evs = sorted(self.events, key=lambda e: e[0])
+        lines, held = [], set()
+        cursor, owed, i = 0.0, 0.0, 0
+        while i < len(evs):
+            t, kind, data = evs[i]
+            span = t - cursor
+            if span - owed >= self.MIN_WAIT:
+                lines.append(f"wait {span - owed:.2f}")
+                owed = 0.0
+            else:
+                owed = max(0.0, owed - span)
+            cursor = t
+            if kind == "click":
+                x, y, button = data
+                lines.append(f"click {x} {y}" + (" right" if button == "right" else ""))
+                owed += self.CLICK_COST
+            elif kind == "down":
+                nxt = evs[i + 1] if i + 1 < len(evs) else None
+                if nxt and nxt[1] == "up" and nxt[2] == data:
+                    dur = nxt[0] - t
+                    if dur < self.PRESS_MAX:
+                        lines.append(f"press {self._name(data)}")
+                        owed += self.PRESS_COST
+                    else:
+                        lines.append(f"hold {self._name(data)} {dur:.2f}")
+                    cursor = nxt[0]
+                    i += 1
+                else:
+                    lines.append(f"down {self._name(data)}")
+                    held.add(data)
+            else:
+                lines.append(f"up {self._name(data)}")
+                held.discard(data)
+            i += 1
+        for k in sorted(held):          # still held when recording stopped
+            lines.append(f"up {self._name(k)}")
+        return lines
 
 
 # --------------------------- Discord webhook ----------------------------
@@ -1293,7 +2925,7 @@ def notify_async(text):
 # turned on for the bot in the Discord developer portal. Only the user IDs typed in Settings may use it.
 BOT_PREFIX = "!"
 BOT_POLL_SECONDS = 2.0
-BOT_COMMANDS_TEXT = "!start  !pause  !resume  !stop  !screenshot  !stats  !status  !help"
+BOT_COMMANDS_TEXT = "!start  !pause  !resume  !stop  !reconnect  !screenshot  !stats  !status  !help"
 _bot = {"stop": None, "sig": None}
 
 
@@ -1367,6 +2999,18 @@ def _bot_run(cmd):
                 _bot_say(f"Could not send the stats: {msg}")
         elif cmd == "status":
             _bot_say(_bot_status_text())
+        elif cmd == "reconnect":
+            if not running():
+                _bot_say("The macro isn't running.")
+            elif _disconnect_template is None:
+                missing = reconnect_missing()
+                _bot_say("Reconnect is off. " + ("Still needed: " + ", ".join(missing) + "."
+                                                 if missing else "Turn it on in Recovery > Reconnect."))
+            elif state.get("reconnecting"):
+                _bot_say("Already reconnecting.")
+            else:
+                state["rc_request"] = True
+                _bot_say("Reconnecting: closing Roblox, rejoining and clicking through the lobby...")
         elif cmd in ("help", "commands"):
             _bot_say("Commands: " + BOT_COMMANDS_TEXT)
     except Exception as e:  # noqa: BLE001
@@ -1455,7 +3099,7 @@ def bot_restart():
 def loot_parts(found):
     """['1 scroll', '2 fragments (body, defence)', '1 serum (attack)'] for the kinds in `found`."""
     parts = []
-    raid = settings["family"] == "Female Raid"
+    raid = raid_counting()
     if "scroll" in found and not raid:
         parts.append("1 scroll")
     if "vessel" in found and raid:
@@ -1487,6 +3131,83 @@ LOOT_EMOJI = {"scroll": "<:scroll:1502824781207310346>", "body": "<:body:1566849
               "serums": "<:SerumBag:1566875481523884305>"}
 
 
+# Bot mode: a bot can only show another server's emojis when it is in that server AND has "Use External
+# Emojis", which is why they showed as plain :name: text. So the bot gets its own copies instead
+# ("application emojis", owned by the bot, usable in every server it is in): the pictures are fetched from
+# Discord's CDN by the ids above and uploaded once; later runs find them by name and reuse them.
+_app_emoji = {"token": None, "map": {}, "retry": 0.0, "done": False}
+_app_emoji_lock = threading.Lock()
+EMOJI_PREFIX = "ymir_"
+
+
+def _discord_call(method, path, token, payload=None):
+    """One authenticated JSON call to the Discord API (waits out a 429 once or twice)."""
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Authorization": "Bot " + token, "User-Agent": "ymir-macro/1.0"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    for _ in range(3):
+        try:
+            req = urllib.request.Request(DISCORD_API + path, data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT) as r:
+                return json.loads(r.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as e:
+            if e.code != 429:
+                raise
+            try:
+                delay = float(json.loads(e.read().decode("utf-8")).get("retry_after", 1))
+            except (ValueError, OSError):
+                delay = 1.0
+            time.sleep(min(10.0, max(0.2, delay)))
+    raise OSError("Discord rate limit")
+
+
+def bot_emoji_map():
+    """{loot key: '<:ymir_key:id>'} for the bot's own emojis (created on first use). Keys that could
+    not be made are missing; a failed try is repeated after 5 minutes."""
+    token = settings["webhook"]["bot_token"].strip()
+    with _app_emoji_lock:
+        c = _app_emoji
+        if c["token"] != token:
+            c.update(token=token, map={}, retry=0.0, done=False)
+        if c["done"] or time.time() < c["retry"] or not token:
+            return dict(c["map"])
+        c["retry"] = time.time() + 300
+        try:
+            app_id = _discord_call("GET", "/applications/@me", token)["id"]
+            have = _discord_call("GET", f"/applications/{app_id}/emojis", token).get("items", [])
+            ids = {e["name"]: e["id"] for e in have}
+        except Exception as exc:  # noqa: BLE001
+            log(f"Discord bot emojis: could not read the bot's emojis ({type(exc).__name__}: {exc})")
+            return dict(c["map"])
+        for key, markup in LOOT_EMOJI.items():
+            name = EMOJI_PREFIX + key
+            try:
+                if name not in ids:
+                    src = re.match(r"<a?:\w+:(\d+)>", markup).group(1)
+                    req = urllib.request.Request(
+                        f"https://cdn.discordapp.com/emojis/{src}.png?size=128",
+                        headers={"User-Agent": "ymir-macro/1.0"})
+                    with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT) as r:
+                        img = r.read()
+                    made = _discord_call("POST", f"/applications/{app_id}/emojis", token, {
+                        "name": name, "image": "data:image/png;base64," + base64.b64encode(img).decode()})
+                    ids[name] = made["id"]
+                c["map"][key] = f"<:{name}:{ids[name]}>"
+            except Exception as exc:  # noqa: BLE001
+                log(f"Discord bot emojis: {key} not made ({type(exc).__name__}: {exc})")
+        c["done"] = len(c["map"]) == len(LOOT_EMOJI)
+        return dict(c["map"])
+
+
+def loot_emoji(key):
+    """The emoji text for a loot kind: the original custom emoji for a webhook, the bot's own copy in bot
+    mode ('' when that copy is not available, so no broken :name: text shows up)."""
+    if settings["webhook"]["use_bot"]:
+        return bot_emoji_map().get(key, "")
+    return LOOT_EMOJI.get(key, "")
+
+
 def loot_name(kind):
     """'attack_serum' -> 'Attack serum', 'body' -> 'Body'."""
     return kind.replace("_", " ").capitalize()
@@ -1499,14 +3220,14 @@ def mission_embed(result, found, mission_seconds=None):
     Female Raid -> vessels, female serum, each fragment."""
     kind = result[0] if result else None
     stats, _results, loot = counters()
-    raid = settings["family"] == "Female Raid"
+    raid = raid_counting()
     word = "Raid" if raid else "Mission"
     main_item = "vessel" if raid else "scroll"
     serum_kinds = ("female_serum",) if raid else SERUM_KINDS
     snap = snapshot()
     done = snap["completed"] + snap["failed"]
     rate = f"{100 * snap['completed'] // done}%" if done else "-"
-    got = [f"{LOOT_EMOJI.get(k, '')} {loot_name(k)}".strip()
+    got = [f"{loot_emoji(k)} {loot_name(k)}".strip()
            for k in (((main_item,) + serum_kinds + FRAGMENT_KINDS) if raid
                      else ((main_item,) + FRAGMENT_KINDS + serum_kinds)) if k in found]
     run = fmt_time(time.time() - report["t0"]) if report["t0"] else "--:--"
@@ -1517,14 +3238,14 @@ def mission_embed(result, found, mission_seconds=None):
         return {"name": name, "value": value or "​", "inline": True}
 
     def emo(k, name=None):   # a loot count with its emoji, like the app's coloured dots
-        return field(name or k.upper(), f"{LOOT_EMOJI.get(k, '')} **{loot.get(k, 0)}**".strip())
+        return field(name or k.upper(), f"{loot_emoji(k)} **{loot.get(k, 0)}**".strip())
     if raid:   # vessels, female serum, then the 4 fragments
         loot_fields = [emo("vessel", ui_word("scrolls").upper()), emo("female_serum", "FEMALE SERUM"),
                        *(emo(k) for k in FRAGMENT_KINDS)]
     else:
-        loot_fields = [field("FRAGMENTS", f"{LOOT_EMOJI['fragments']} **{snap['fragments']}**"),
+        loot_fields = [field("FRAGMENTS", f"{loot_emoji('fragments')} **{snap['fragments']}**"),
                        emo("scroll", ui_word("scrolls").upper()),
-                       field("SERUMS", f"{LOOT_EMOJI['serums']} **{snap['serums']}**"),
+                       field("SERUMS", f"{loot_emoji('serums')} **{snap['serums']}**"),
                        # below the totals: each fragment, then each serum (9 = 3 full rows)
                        *(emo(k) for k in FRAGMENT_KINDS),
                        *(emo(k, k.split("_")[0].upper()) for k in SERUM_KINDS)]
@@ -1594,7 +3315,7 @@ def rescue_embed(eliminated, mission_no, mission_seconds=None):
     """Discord embed for the stuck-mission rescue: it started / it worked."""
     timeout = mission_timeout()
     limit = f"{int(timeout // 60)}m {int(timeout % 60):02d}s"
-    word = "Raid" if settings["family"] == "Female Raid" else "Mission"
+    word = "Raid" if raid_counting() else "Mission"
     low = word.lower()
     if eliminated:
         embed = {
@@ -1615,6 +3336,50 @@ def rescue_embed(eliminated, mission_no, mission_seconds=None):
         }
     embed["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return embed
+
+
+def _reconnect_shot():
+    """The Roblox window right now (BGR), or None if it can't be grabbed. Called the moment a reconnect
+    is triggered, before Roblox is closed, so the picture shows what the macro saw."""
+    try:
+        return grab_roblox()
+    except Exception as e:  # noqa: BLE001
+        log(f"Discord: no screenshot of the disconnect ({type(e).__name__}: {e})")
+        return None
+
+
+def notify_reconnect_async(reason, shot=None):
+    """Tell Discord (webhook or bot) that a reconnect started, with the screenshot of what the macro saw
+    when it was triggered, for troubleshooting. Sent in the background; mentions you when mentions are on."""
+    if not webhook_url():
+        return
+    if str(reason).startswith("the Disconnect Image"):
+        text = "Disconnected from the game - closing Roblox and rejoining..."
+        trigger = "The Disconnect Image was seen on screen."
+    else:
+        text = f"Rejoining the game ({reason}) - closing Roblox and rejoining..."
+        trigger = f"Trigger: {reason}."
+    embed = {
+        "title": "Reconnect triggered",
+        "color": 0xEF4444,
+        "description": trigger + "\nThe screenshot below is what the macro saw at that moment.",
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+    def work():
+        png = None
+        if shot is not None:
+            try:
+                png = cv2.imencode(".png", shot)[1].tobytes()
+            except Exception as e:  # noqa: BLE001
+                log(f"Discord: could not encode the disconnect screenshot ({type(e).__name__}: {e})")
+        if png is not None:
+            ok, msg = post_webhook(text, png=png, ping=True, embed=embed)
+        else:
+            ok, msg = post_webhook(text, ping=True)      # no picture: the plain message as before
+        if not ok:
+            log(f"Discord: {msg}")
+    threading.Thread(target=work, daemon=True).start()
 
 
 def notify_rescue_async(eliminated, mission_no, mission_seconds=None):
@@ -1638,7 +3403,7 @@ report = {"run": 0, "base": None, "hourly": [], "t0": 0.0}
 def snapshot():
     _st, results, loot = counters()
     return {"completed": results["completed"], "failed": results["failed"],
-            "scrolls": loot.get("vessel" if settings["family"] == "Female Raid" else "scroll", 0),
+            "scrolls": loot.get("vessel" if raid_counting() else "scroll", 0),
             "fragments": sum(loot.get(k, 0) for k in FRAGMENT_KINDS),
             "serums": sum(loot.get(k, 0) for k in SERUM_KINDS)}
 
@@ -1806,7 +3571,7 @@ worker = None
 def counters():
     """(stats, results, loot) of the config that is picked now: the raid's own counts while Female
     Raid is selected, the mission ones for every other config. The loot is the same for both."""
-    if settings["family"] == "Female Raid":
+    if raid_counting():
         return raid_stats, raid_results, raid_loot
     return stats, results, loot
 
@@ -1822,6 +3587,8 @@ _raid_templates = {}             # Female Raid: {"skip": {...}, "finish": {...}}
 _loot_templates = {}
 _result_templates = {}
 _grab_template = None
+_disconnect_template = None       # Reconnect: the Disconnect Image (None = reconnect off)
+_reconnect_images = {}            # Reconnect: {"select": templates, "play": templates}
 _last_scan = 0.0
 _last_grab = 0.0
 
@@ -1834,8 +3601,23 @@ class RetryFound(Exception):
         self.screen = screen      # fast mode only: the screenshot the button was found on
 
 
+class Disconnected(Exception):
+    """Rejoin the game (see reconnect_rejoin). `reason`: the Disconnect Image was seen, the failsafe
+    rescue ran longer than RECONNECT_RESCUE_LIMIT, or the bot command !reconnect was used."""
+
+    def __init__(self, reason="the Disconnect Image was seen", screen=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.screen = screen      # BGR screenshot of what the macro saw when the reconnect was triggered
+
+
 def log(msg):
     ev.put(("log", msg))
+
+
+def log_warn(msg):
+    """A line in the activity log in bold yellow."""
+    ev.put(("log", msg, "warn"))
 
 
 def show(title, detail_text=""):
@@ -1875,7 +3657,8 @@ def save_stats():
             "loot": dict(loot),
             "raid": {"raids": raid_stats["missions"], "retries": raid_stats["retries"],
                      "completed": raid_results["completed"], "failed": raid_results["failed"]},
-            "settings": {k: v for k, v in settings.items() if k != "timings"}}
+            "settings": stats_file_settings()}
+    sync_coordinates()      # config.json first: the coordinates are not kept in this file any more
     try:
         with _save_lock:   # the macro thread and the Settings window both save
             tmp = stats_path() + ".tmp"
@@ -1890,16 +3673,171 @@ def config_path():
     return os.path.join(data_dir(), CONFIG_FILE)
 
 
+COORD_KEY = "coordinates"        # config.json: the coordinates picked outside Edit configs
+_coords_written = [None]         # the coordinates config.json holds right now
+
+
+def _valid_spot(v):
+    return (isinstance(v, (list, tuple)) and len(v) == 2
+            and all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in v))
+
+
+def coordinates_snapshot():
+    """Failsafe click spot + every Reconnect spot (the chest / aim spots are timings: same file)."""
+    fs = settings["failsafe"]
+    click = [fs["click_x"], fs["click_y"]] if fs["click_x"] is not None and fs["click_y"] is not None else None
+    spots = {k: [v[0], v[1]] for k, v in settings["reconnect"]["spots"].items() if _valid_spot(v)}
+    return {"failsafe_click": click, "reconnect_spots": spots}
+
+
+def apply_coordinates(co):
+    """Read the coordinates block of config.json (it wins over an older copy in the stats file)."""
+    if not isinstance(co, dict):
+        return
+    fs = settings["failsafe"]
+    if "failsafe_click" in co:
+        click = co["failsafe_click"]
+        if _valid_spot(click):
+            fs["click_x"], fs["click_y"] = click[0], click[1]
+        elif click is None:
+            fs["click_x"] = fs["click_y"] = None
+    spots = co.get("reconnect_spots")
+    if isinstance(spots, dict):
+        settings["reconnect"]["spots"] = {k: [v[0], v[1]] for k, v in spots.items()
+                                          if k in dict(RECONNECT_SPOTS) and _valid_spot(v)}
+
+
+def sync_coordinates():
+    """Write config.json again when a coordinate changed since it was last written."""
+    if coordinates_snapshot() != _coords_written[0]:
+        save_timings()
+
+
+def stats_file_settings():
+    """The settings part of the stats json: everything except what lives in config.json."""
+    data = {k: v for k, v in settings.items() if k != "timings"}
+    data["failsafe"] = {k: v for k, v in settings["failsafe"].items() if k not in ("click_x", "click_y")}
+    data["reconnect"] = {k: v for k, v in settings["reconnect"].items() if k != "spots"}
+    return data
+
+
+def validate_reconnect_flags():
+    """Reconnect / Join VIP only stay on while everything they need is set (checked once the
+    coordinates are read from config.json)."""
+    rc = settings["reconnect"]
+    if rc.get("vip", {}).get("enabled") and reconnect_vip_missing():
+        rc["vip"]["enabled"] = False
+    if rc.get("enabled") and reconnect_missing():
+        rc["enabled"] = False
+
+
 def save_timings():
-    """config.json (Documents/Ymir Macro): ONLY the timings changed in Edit configs."""
+    """config.json (Documents/Ymir Macro): the timings changed in Edit configs (this includes the
+    chest and aim coordinates) plus every other coordinate under "coordinates"."""
     try:
         with _save_lock:
+            snap = coordinates_snapshot()
+            data = dict(settings["timings"])
+            data[COORD_KEY] = snap
             tmp = config_path() + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(settings["timings"], f, indent=2)
+                json.dump(data, f, indent=2)
             os.replace(tmp, config_path())   # never leaves a half-written file behind
+            _coords_written[0] = snap
     except OSError as e:
         log(f"Could not save {CONFIG_FILE}: {e}")
+
+
+BACKUP_FOLDER = "backup"         # Documents\\Ymir Macro\\backup: a copy of both json files
+
+
+def backup_dir():
+    path = os.path.join(data_dir(), BACKUP_FOLDER)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        pass
+    return path
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _backup_pairs():
+    """[(file name, file in use, its backup)] for the stats json and config.json."""
+    return [(name, os.path.join(data_dir(), name), os.path.join(backup_dir(), name))
+            for name in (STATS_FILE, CONFIG_FILE)]
+
+
+def save_backups(only_missing=False):
+    """Copy both json files into the backup folder. A file that can't be read (or is not valid
+    json) is never copied, so a broken file can't replace a good backup."""
+    for _name, live, bak in _backup_pairs():
+        if only_missing and os.path.exists(bak):
+            continue
+        if _read_json(live) is None:
+            continue
+        try:
+            tmp = bak + ".tmp"
+            shutil.copyfile(live, tmp)
+            os.replace(tmp, bak)
+        except OSError:
+            pass
+
+
+def differing_backups():
+    """Names of the json files whose backup is different from the file in use (a missing /
+    unreadable file in use counts as different, a missing backup does not)."""
+    out = []
+    for name, live, bak in _backup_pairs():
+        saved = _read_json(bak)
+        if saved is not None and saved != _read_json(live):
+            out.append(name)
+    return out
+
+
+def restore_backups(names):
+    for name, live, bak in _backup_pairs():
+        if name in names:
+            try:
+                tmp = live + ".tmp"
+                shutil.copyfile(bak, tmp)
+                os.replace(tmp, live)
+            except OSError:
+                pass
+
+
+def offer_backup_restore():
+    """At start: when a backup differs from the files in use (e.g. the computer shut off and a
+    json was reset), ask whether the backup should overwrite them. Runs before anything is read."""
+    names = differing_backups()
+    if not names:
+        return
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except tk.TclError:
+        pass
+    try:
+        yes = messagebox.askyesno(
+            "ymir - backup found",
+            "The backup of your settings is different from the files in use:\n\n  "
+            + "\n  ".join(names)
+            + "\n\nThis can happen when the computer shut off and a file was reset.\n\n"
+              "Overwrite the files in use with the backup?\n"
+              "Yes = restore the backup.  No = keep the current files "
+              "(the backup is replaced when the macro closes).",
+            parent=root)
+    finally:
+        root.destroy()
+    if yes:
+        restore_backups(names)
 
 
 def load_timings():
@@ -1917,6 +3855,8 @@ def load_timings():
         return                  # unreadable: keep what there is, the next change rewrites it
     settings["timings"] = {}
     apply_timings(data)
+    if isinstance(data, dict):
+        apply_coordinates(data.get(COORD_KEY))
 
 
 def load_stats():
@@ -1969,7 +3909,7 @@ def reset_stats():
         lt[kind] = 0
     report_rebase()
     push_stats()
-    log("Raid stats reset to 0" if settings["family"] == "Female Raid" else "Mission stats reset to 0")
+    log("Raid stats reset to 0" if raid_counting() else "Mission stats reset to 0")
 
 
 def set_status(key):
@@ -2311,16 +4251,16 @@ def check_grabbed(screen):
     global _last_grab
     if _grab_template is None or time.time() - _last_grab < GRAB_REPEAT:
         return
-    if settings["family"] == "Shiki":
-        return   # Shiki: ability 1 is a perk, no need to press it
-    if find_template(red_mask(screen), _grab_template, GRAB_THRESHOLD):
+    if settings["family"] in ("Shiki", "Female Raid", "Colossal Raid"):
+        return   # Shiki: ability 1 is a perk, no need to press it; raids use that key themselves
+    if find_template(red_mask(screen), _grab_template, image_conf(GRAB_FILE, GRAB_THRESHOLD)):
         _last_grab = time.time()
         log(f"Grabbed! Pressing {KEY_GRAB.upper()}")
         tap(KEY_GRAB)
 
 
 def icon_visible():
-    return find_quality_template(grab_screen(), _start_template, START_THRESHOLD) is not None
+    return find_quality_template(grab_screen(), _start_template, image_conf(START_TEMPLATE_FILE, START_THRESHOLD)) is not None
 
 
 # --------------------- tick / wait (stay responsive) --------------------
@@ -2363,7 +4303,7 @@ def _log_retry_score(screen, scales):
         best = best_match(screen, tpl, scales)
         if best:
             log(f"[debug] retry best score ({quality}): {best[2]:.3f} "
-                f"(needs {relax(THRESHOLD):.2f}), template size {best[3]}x{best[4]}")
+                f"(needs {relax(image_conf(TEMPLATE_FILE, THRESHOLD)):.2f}), template size {best[3]}x{best[4]}")
 
 
 _retry_scans = 0
@@ -2372,12 +4312,12 @@ _retry_scans = 0
 def _match_retry(screen, scales):
     """retry_text.png first, then alt_retry_button.png, at the given template sizes.
     Returns (match, quality, size) or None. size = how much bigger/smaller than the picture."""
-    found = find_quality_template(screen, _retry_template, THRESHOLD, scales)
+    found = find_quality_template(screen, _retry_template, image_conf(TEMPLATE_FILE, THRESHOLD), scales)
     if found:
         match, quality = found
         return match, quality, match[3] / _retry_template[quality].shape[1]
     for templates, dx in _alt_retry_templates:
-        alt = find_quality_template(screen, templates, ALT_RETRY_THRESHOLD, scales)
+        alt = find_quality_template(screen, templates, image_conf(ALT_RETRY_FILE, ALT_RETRY_THRESHOLD), scales)
         if alt:
             (cx, cy, score, w, h), quality = alt
             size = w / templates[quality].shape[1]
@@ -2438,18 +4378,24 @@ def scan_for_retry():
 
 def _mouse_move_down(pixels):
     """Relative mouse movement (what a locked mouse in Roblox needs to turn the camera)."""
+    try:
+        if settings.get("failsafe", {}).get("look_invert"):
+            pixels = -pixels
+    except Exception:  # noqa: BLE001
+        pass
     if IS_WIN:
         ctypes.windll.user32.mouse_event(0x0001, 0, int(pixels), 0, 0)   # MOUSEEVENTF_MOVE
     else:
         pydirectinput.moveRel(0, int(pixels), _pause=False)
 
 
-def look_down(check, seconds=None, pixels=None, settle=0.15):
+def look_down(check, seconds=None, pixels=None, settle=0.15, step=None):
     """Press ctrl, move the mouse down for `seconds` (default LOOK_DOWN_TIME), press ctrl again.
     `settle` = pause after the second ctrl (0 = return the moment the look down has ended).
     `check` is called all the time (stop / pause handling, may raise SystemExit)."""
     seconds = LOOK_DOWN_TIME if seconds is None else seconds
     pixels = LOOK_DOWN_PIXELS if pixels is None else pixels
+    step = LOOK_DOWN_STEP if step is None else step
     def press_ctrl():
         pydirectinput.keyDown(LOOK_DOWN_KEY)
         try:
@@ -2469,7 +4415,7 @@ def look_down(check, seconds=None, pixels=None, settle=0.15):
     while time.time() < end:
         check()
         _mouse_move_down(pixels)
-        time.sleep(LOOK_DOWN_STEP)
+        time.sleep(step)
     press_ctrl()
     end = time.time() + settle               # let the cursor unlock before clicking
     while time.time() < end:
@@ -2540,10 +4486,11 @@ def click_middle(cx, cy):
 
 def rescue_clicks(debug=False, reason=None):
     """Stuck mission (longer than the failsafe time): spam ability 2, wait, look at the ground
-    (ctrl, mouse down for 2s, ctrl), then click (X centre / 80% Y, or the coordinate picked in
+    (ctrl, mouse down for 2s, ctrl), then click (X centre / 83% Y, or the coordinate picked in
     Settings) every RESCUE_CLICK_DELAY seconds until the retry button can be seen. The retry button being found raises RetryFound, so the normal
     end-of-mission handling takes over."""
     state["rescuing"] = True
+    state["rescue_t0"] = None if debug else time.time()   # tick(): a rescue past RECONNECT_RESCUE_LIMIT rejoins
     if not debug:
         state["rescued"] = True
     for held in (KEY_STRAFE_D, KEY_STRAFE):
@@ -2554,8 +4501,9 @@ def rescue_clicks(debug=False, reason=None):
     if not debug:
         notify_rescue_async(False, counters()[0]["missions"])  # Discord: stuck, trying to eliminate
     cx, cy = failsafe_click_point(*failsafe_default_point())
-    where = "the picked spot" if (cx, cy) != failsafe_default_point() else "bottom-centre (50% X, 80% Y)"
+    where = "the picked spot" if (cx, cy) != failsafe_default_point() else "bottom-centre (50% X, 83% Y)"
     look = bool(settings["failsafe"]["look_down"])      # Settings > Configs > Failsafe > Look down
+    shiftlock = bool(settings["failsafe"]["shiftlock"]) # when on: look down + a delay before clicking
     ground = "looking at the ground, " if look else ""
     if reason:      # raid failsafe
         log(f"Raid failsafe ({reason}) - ejecting, {ground}"
@@ -2572,6 +4520,13 @@ def rescue_clicks(debug=False, reason=None):
             tick(scan_retry=False)                      # stop / pause
             loop_start = time.time()
             scan_for_retry()                            # raises RetryFound when it is visible
+            if reason and "finish" in _raid_templates:  # raid failsafe: stop at the finish button too
+                fin = raid_find("finish", grab_screen())
+                if fin:
+                    log("Raid failsafe: finish button seen - failsafe stopped")
+                    state["rescuing"] = False
+                    raid_finish(fin)
+                    raise RaidFinished
             click_middle(cx, cy)
             end = loop_start + RESCUE_CLICK_DELAY      # click-to-click gap = exactly the delay
             while time.time() < end:
@@ -2596,11 +4551,487 @@ def rescue_clicks(debug=False, reason=None):
             show("Stuck mission", f"Waiting {remaining:.0f}s before "
                                   f"{'looking down' if look else 'clicking'}")
             wait(min(0.5, remaining))
-        if look:        # ctrl, mouse down, ctrl - off by default (on some setups the camera goes UP)
-            look_down(lambda: tick(scan_retry=False))
+        if shiftlock:        # shift lock on: look down, then a delay, then click
+            fsl = settings["failsafe"]
+            look_down(lambda: tick(scan_retry=False), seconds=fsl["look_time"],
+                      pixels=fsl["look_pixels"], step=fsl["look_step"])
+            wait(SHIFTLOCK_CLICK_DELAY)   # delay between lookdown and clicking
+        # shift lock off: no look down, no delay - click straight away
         click_phase()
     finally:
         state["rescuing"] = False
+        state["rescue_t0"] = None
+
+
+_fs_test = {"cancel": threading.Event(), "thread": None, "msgs": queue.Queue()}
+
+
+def failsafe_test_running():
+    th = _fs_test["thread"]
+    return th is not None and th.is_alive()
+
+
+def failsafe_test_stop():
+    _fs_test["cancel"].set()
+
+
+def failsafe_test_start(countdown=3.0, clicks=5):
+    """Failsafe > Test: only the look down (if it is on) and the clicking part of the rescue, once
+    - no ability 2, no waiting, no retry detection. Messages go to _fs_test["msgs"] as
+    (text, kind) with kind None / "good" / "error" / "done"."""
+    cancel = _fs_test["cancel"]
+    cancel.clear()
+    msgs = _fs_test["msgs"]
+
+    def check():
+        if cancel.is_set() or state["quit"]:
+            raise SystemExit
+
+    def nap(seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            check()
+            time.sleep(0.02)
+
+    def run():
+        try:
+            fs = dict(settings["failsafe"])
+            left = countdown
+            while left > 0:
+                msgs.put((f"Test: click into Roblox - starting in {left:.0f}s", None))
+                nap(min(1.0, left))
+                left -= 1.0
+            with mss.mss() as sct:
+                m = pick_monitor(sct.monitors)
+            dx, dy = m["left"] + m["width"] // 2, m["top"] + int(m["height"] * FAILSAFE_DEFAULT_Y)
+            cx, cy = (fs["click_x"], fs["click_y"]) if (
+                fs["click_x"] is not None and fs["click_y"] is not None) else (dx, dy)
+            if fs["look_down"]:
+                msgs.put((f"Test: looking down ({fs['look_time']:g}s, {fs['look_pixels']}px "
+                          f"every {fs['look_step']:g}s)", None))
+                look_down(check, seconds=fs["look_time"], pixels=fs["look_pixels"],
+                          step=fs["look_step"])
+            else:
+                msgs.put(("Test: look down is off - clicking only", None))
+            for i in range(1, clicks + 1):
+                check()
+                msgs.put((f"Test: click {i}/{clicks} at {cx}, {cy}", None))
+                click_middle(cx, cy)
+                nap(RESCUE_CLICK_DELAY)
+            msgs.put(("Test finished", "good"))
+        except SystemExit:
+            msgs.put(("Test stopped", None))
+        except Exception as exc:  # noqa: BLE001
+            msgs.put((f"Test failed: {exc}", "error"))
+        finally:
+            try:
+                pydirectinput.keyUp(LOOK_DOWN_KEY)      # never leave ctrl held
+            except Exception:  # noqa: BLE001
+                pass
+            msgs.put(("", "done"))
+
+    th = threading.Thread(target=run, daemon=True)
+    _fs_test["thread"] = th
+    th.start()
+
+
+def _modifiers_key():
+    fam = settings.get("family", "")
+    if fam == "Colossal Raid":
+        return "modifiers_colossal"
+    if family_is_raid(fam):
+        return "modifiers_female"
+    return "modifiers_missions"
+
+def modifiers_settings():
+    """The Add modifiers settings (always a full dict, even for an old settings file)."""
+    if settings.get("family") == "Colossal Raid":
+        mods = dict(DEFAULT_COLOSSAL_MODIFIERS)
+        allowed = set(DEFAULT_COLOSSAL_MODIFIERS)
+    else:
+        mods = dict(DEFAULT_MODIFIERS)
+        allowed = set(DEFAULT_MODIFIERS)
+    try:
+        saved = settings["reconnect"].get(_modifiers_key(), {})
+        mods.update({k: bool(v) for k, v in saved.items() if k in allowed})
+    except Exception:  # noqa: BLE001
+        pass
+    if settings.get("family") == "Colossal Raid":
+        mods["simple"] = True   # simple is always on
+    return mods
+
+
+def modifiers_enabled():
+    return bool(modifiers_settings()["enabled"])
+
+
+def run_modifier_sequence(mods=None, check=None, say=None, raid=None):
+    """The modifier menu: \\ (UI navigation on), right x4, wait 0.4s, left once, Enter (opens the
+    Modifiers button), down once, up x7 in 1s, down x4 (x3 for a raid, 0.5s apart), then one down per
+    row - Oddball, Injury prone, Chronic injuries, Fog, a skipped option, Time trial - with Enter on
+    the rows that are switched on (0.5s between all down presses), then down x4 and Enter once, and
+    \\ turns the UI navigation off again. For a raid Oddball is never switched on (it is greyed out
+    in the Reconnect window). `raid` None = the macro that is picked now. `check` (Test button) is
+    called often and may raise SystemExit; without it the macro's own wait() is used so stop / pause
+    keep working."""
+    mods = dict(mods) if mods is not None else modifiers_settings()
+    if raid is None:
+        raid = raid_counting()
+    colossal = settings.get("family") == "Colossal Raid"
+    if raid:
+        mods["oddball"] = False                         # no Oddball in raids, whatever was saved
+    mod_list = COLOSSAL_MODIFIER_LIST if colossal else MODIFIER_LIST
+    mod_rows = COLOSSAL_MODIFIER_ROWS if colossal else MODIFIER_ROWS
+    if raid and settings.get("family") == "Colossal Raid":
+        pre_downs = MODIFIER_COLOSSAL_PRE_DOWNS
+    else:
+        pre_downs = MODIFIER_RAID_PRE_DOWNS if raid else MODIFIER_PRE_DOWNS
+
+    def nap(seconds):
+        if seconds <= 0:
+            return
+        if check is None:
+            wait(seconds, scan=False)
+            return
+        end = time.time() + seconds
+        while True:
+            check()
+            left = end - time.time()
+            if left <= 0:
+                break
+            time.sleep(min(0.02, left))
+
+    def press(key):
+        pydirectinput.keyDown(key)
+        try:
+            nap(MODIFIER_KEY_HOLD)
+        finally:
+            pydirectinput.keyUp(key)
+
+    def down(enter=False):
+        """One down press; Enter after a short pause when asked; the whole step lasts DOWN_GAP."""
+        t0 = time.time()
+        press("down")
+        if enter:
+            nap(MODIFIER_KEY_GAP)
+            press("enter")
+        nap(MODIFIER_DOWN_GAP - (time.time() - t0))
+
+    def note(text):
+        if say:
+            say(text)
+
+    try:
+        note("Modifiers: UI navigation on")
+        press(MODIFIER_OPEN_KEY)
+        nap(MODIFIER_KEY_GAP)
+        for _ in range(MODIFIER_RIGHT_PRESSES):
+            press("right")
+            nap(MODIFIER_KEY_GAP)
+        nap(MODIFIER_MENU_WAIT)
+        press("left")
+        nap(MODIFIER_KEY_GAP)
+        press("enter")                                  # the Modifiers button is open
+        nap(MODIFIER_MENU_WAIT)
+        press("down")
+        nap(MODIFIER_KEY_GAP)
+        gap = max(0.0, MODIFIER_UP_TIME / MODIFIER_UP_PRESSES - MODIFIER_KEY_HOLD)
+        for _ in range(MODIFIER_UP_PRESSES):
+            press("up")
+            nap(gap)
+        nap(MODIFIER_KEY_GAP)
+        for _ in range(pre_downs):
+            down()
+        note("Modifiers: " + (", ".join(name for key, name in mod_list if mods.get(key))
+                              or "none") + " will be set")
+        for key, _name in mod_rows:
+            down(enter=bool(key and mods.get(key)))
+        for _ in range(MODIFIER_END_DOWNS):
+            down()
+        press("enter")
+        nap(MODIFIER_KEY_GAP)
+        press(MODIFIER_CLOSE_KEY)                       # UI navigation off again
+        nap(MODIFIER_KEY_GAP)
+    finally:
+        for key in ("left", "right", "up", "down", "enter", MODIFIER_OPEN_KEY, MODIFIER_CLOSE_KEY):
+            try:
+                pydirectinput.keyUp(key)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+_mod_test = {"cancel": threading.Event(), "thread": None, "msgs": queue.Queue()}
+
+
+def modifier_test_running():
+    th = _mod_test["thread"]
+    return th is not None and th.is_alive()
+
+
+def modifier_test_stop():
+    _mod_test["cancel"].set()
+
+
+def modifier_test_start(countdown=MODIFIER_TEST_COUNTDOWN):
+    """Reconnect > Add modifiers > Test: runs the modifier menu once with the current toggles (even
+    when Add modifiers is off). Messages go to _mod_test["msgs"] as (text, kind) with kind None /
+    "good" / "error" / "done"."""
+    cancel = _mod_test["cancel"]
+    cancel.clear()
+    msgs = _mod_test["msgs"]
+    mods = modifiers_settings()
+    raid = raid_counting()          # read here, not in the thread
+
+    def check():
+        if cancel.is_set() or state["quit"]:
+            raise SystemExit
+
+    def run():
+        try:
+            left = float(countdown)
+            while left > 0:
+                msgs.put((f"Test: click into Roblox - starting in {left:.0f}s", None))
+                end = time.time() + min(1.0, left)
+                while time.time() < end:
+                    check()
+                    time.sleep(0.02)
+                left -= 1.0
+            run_modifier_sequence(mods, check=check, say=lambda t: msgs.put((t, None)), raid=raid)
+            msgs.put(("Test finished", "good"))
+        except SystemExit:
+            msgs.put(("Test stopped", None))
+        except Exception as exc:  # noqa: BLE001
+            msgs.put((f"Test failed: {exc}", "error"))
+        finally:
+            msgs.put(("", "done"))
+
+    th = threading.Thread(target=run, daemon=True)
+    _mod_test["thread"] = th
+    th.start()
+
+
+def set_clipboard_text(text):
+    """Put text on the clipboard (Windows: ctypes, macOS: pbcopy). True when it worked."""
+    try:
+        if IS_WIN:
+            import ctypes.wintypes as wt
+            u32 = ctypes.WinDLL("user32")        # own copies, so the argtypes below affect nothing else
+            k32 = ctypes.WinDLL("kernel32")
+            u32.OpenClipboard.argtypes = [wt.HWND]
+            u32.SetClipboardData.argtypes = [wt.UINT, ctypes.c_void_p]
+            k32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+            k32.GlobalAlloc.restype = ctypes.c_void_p
+            k32.GlobalLock.argtypes = [ctypes.c_void_p]
+            k32.GlobalLock.restype = ctypes.c_void_p
+            k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+            data = (text + "\0").encode("utf-16-le")
+            for _ in range(10):                  # the clipboard may be busy for a moment
+                if u32.OpenClipboard(None):
+                    break
+                time.sleep(0.05)
+            else:
+                return False
+            try:
+                u32.EmptyClipboard()
+                handle = k32.GlobalAlloc(0x0002, len(data))        # GMEM_MOVEABLE
+                if not handle:
+                    return False
+                ptr = k32.GlobalLock(handle)
+                if not ptr:
+                    return False
+                ctypes.memmove(ptr, data, len(data))
+                k32.GlobalUnlock(handle)
+                return bool(u32.SetClipboardData(13, handle))      # CF_UNICODETEXT
+            finally:
+                u32.CloseClipboard()
+        if IS_MAC:
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=5, check=True)
+            return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"Could not use the clipboard: {type(exc).__name__}: {exc}")
+    return False
+
+
+def _tap_key(key):
+    pydirectinput.keyDown(key)
+    try:
+        time.sleep(MODIFIER_KEY_HOLD)
+    finally:
+        pydirectinput.keyUp(key)
+
+
+def reconnect_paste_vip_code():
+    """Paste the VIP code into the box that is focused and press Enter. The code goes on the clipboard
+    and Ctrl+V (Cmd+V on a Mac) pastes it; when the clipboard can't be used it is typed key by key."""
+    code = reconnect_vip_settings()["code"]
+    if set_clipboard_text(code):
+        mod = "command" if IS_MAC else "ctrl"
+        pydirectinput.keyDown(mod)
+        try:
+            time.sleep(MODIFIER_KEY_HOLD)
+            _tap_key("v")
+            time.sleep(MODIFIER_KEY_HOLD)
+        finally:
+            pydirectinput.keyUp(mod)
+    else:
+        log("Reconnect: clipboard not available - typing the VIP code instead")
+        for ch in code:
+            if ch.isupper():
+                pydirectinput.keyDown("shift")
+            try:
+                _tap_key(ch.lower())
+            finally:
+                if ch.isupper():
+                    pydirectinput.keyUp("shift")
+            time.sleep(MODIFIER_KEY_GAP / 2)
+    wait(RECONNECT_VIP_PASTE_WAIT, scan=False)
+    _tap_key("enter")
+
+
+def reconnect_seen(kind):
+    """True when the Select / Play picture of Reconnect is on the screen right now."""
+    tpl = _reconnect_images.get(kind)
+    return bool(tpl) and bool(find_quality_template(grab_screen(), tpl, RECONNECT_THRESHOLD))
+
+
+def reconnect_wait_for(gate, i, total, name):
+    """Wait until the Select / Play picture is on screen. False when it has not shown within
+    RECONNECT_IMAGE_TIMEOUT."""
+    label = RECONNECT_IMAGE_NAMES[gate]
+    give_up = time.time() + RECONNECT_IMAGE_TIMEOUT
+    while not reconnect_seen(gate):
+        left = give_up - time.time()
+        if left <= 0:
+            log(f'Reconnect: the "{label}" picture did not show within '
+                f"{RECONNECT_IMAGE_TIMEOUT:g}s - {name} was not clicked")
+            return False
+        show("Reconnecting", f'Step {i}/{total}: waiting for "{label}" to show ({left:.0f}s)')
+        wait(0.5, scan=False)
+    log(f'Reconnect: "{label}" seen')
+    return True
+
+
+def reconnect_countdown(i, total, name, seconds):
+    end = time.time() + seconds
+    while True:
+        remaining = end - time.time()
+        if remaining <= 0:
+            break
+        show("Reconnecting", f"Step {i}/{total}: {name} in {remaining:.0f}s")
+        wait(min(0.5, remaining), scan=False)
+
+
+def reconnect_clicks():
+    """After the rejoin: click the picked coordinates one by one (the 4 shared ones, then the 4 of
+    the Missions / Raids tab). The first click (Pick a slot) waits until the Select picture is on
+    screen and happens RECONNECT_FIRST_DELAY seconds later - no other wait before it. Every other
+    click waits the Click delay (reconnect_click_delay(), 2.5s by default; the Play click after Create waits the Play delay, 0.5s by default), and Click play (lobby) then also waits until the Play
+    picture is on screen. Returns False when a picture did not show within RECONNECT_IMAGE_TIMEOUT
+    (nothing more is clicked then), True when every click was made."""
+    steps = reconnect_steps()
+    total = len(steps)
+    for i, (name, (x, y), gate, key) in enumerate(steps, 1):
+        if gate == "select":
+            if not reconnect_wait_for(gate, i, total, name):
+                return False
+            if not state.get("rc_notified"):      # Discord: the game is back (Select seen) - once per rejoin
+                state["rc_notified"] = True
+                notify_async("Reconnected successfully - the game has loaded, clicking through the lobby now.")
+            reconnect_countdown(i, total, name, RECONNECT_FIRST_DELAY)
+        else:
+            reconnect_countdown(i, total, name, reconnect_play_delay() if key in RECONNECT_PLAY_KEYS
+                                else reconnect_click_delay())
+            if gate and not reconnect_wait_for(gate, i, total, name):
+                return False
+        if key == RECONNECT_VIP_CODE_KEY:
+            show("Reconnecting", f"Step {i}/{total}: pasting the VIP code")
+            log(f"Reconnect step {i}/{total}: pasting the VIP code and pressing Enter")
+            reconnect_paste_vip_code()
+            continue
+        if key == RECONNECT_VIP_LOBBY_KEY and reconnect_vip_enabled():
+            # VIP server: one click on Choose lobby is not enough - spam it for a moment
+            show("Reconnecting", f"Step {i}/{total}: spamming {name}")
+            log(f"Reconnect step {i}/{total}: spamming {name} ({x}, {y}) for "
+                f"{RECONNECT_VIP_LOBBY_SPAM_TIME:g}s (Join VIP server)")
+            raid_click_spam(x, y, RECONNECT_VIP_LOBBY_SPAM_TIME,
+                            RECONNECT_VIP_LOBBY_SPAM_INTERVAL, name, jitter=0)
+            continue
+        show("Reconnecting", f"Step {i}/{total}: clicking {name}")
+        log(f"Reconnect step {i}/{total}: clicking {name} ({x}, {y})")
+        click_middle(x, y)
+    return True
+
+
+def reconnect_launch(reason):
+    """One rejoin: close Roblox, launch the game again (roblox://placeId=...), stay hands off while
+    it loads - for at most RECONNECT_LOAD_WAIT seconds: the wait ends as soon as the Select picture
+    is on screen."""
+    state["rescuing"] = False
+    state["rescue_t0"] = None
+    state["mission_t0"] = None
+    _raid["active"] = False
+    _skip_spam["until"] = 0.0
+    release_all_keys()
+    set_status("waiting")
+    show("Reconnecting", "Closing Roblox")
+    log(f"Reconnect: {reason} - closing Roblox and rejoining the game")
+    if IS_WIN:
+        for exe in ("RobloxPlayerBeta.exe", "Windows10Universal.exe"):
+            try:
+                subprocess.run(["taskkill", "/F", "/IM", exe], capture_output=True,
+                               timeout=10, creationflags=0x08000000)
+            except Exception:  # noqa: BLE001
+                pass
+    wait(RECONNECT_CLOSE_WAIT, scan=False)
+    link = f"roblox://placeId={ROBLOX_GAME_ID}"
+    show("Reconnecting", f"Launching game {ROBLOX_GAME_ID}")
+    log(f"Launching {link}")
+    try:
+        if IS_WIN:
+            os.startfile(link)
+        else:
+            webbrowser.open(link)
+    except Exception as exc:  # noqa: BLE001
+        log(f"Could not launch Roblox: {type(exc).__name__}: {exc}")
+    end = time.time() + RECONNECT_LOAD_WAIT
+    while True:
+        remaining = end - time.time()
+        if remaining <= 0:
+            break
+        if reconnect_seen("select"):          # the lobby is up: no need to wait out the rest
+            log('Reconnect: "Select" seen - skipping the rest of the load wait')
+            break
+        show("Reconnecting", f"Waiting for the game to load... {remaining:.0f}s")
+        wait(min(0.5, remaining), scan=False)
+
+
+def reconnect_rejoin(reason="the Disconnect Image was seen", screen=None):
+    """Force a rejoin: reconnect_launch(), then click the picked coordinates step by step
+    (reconnect_clicks). If the Select / Play picture never shows, the whole rejoin is tried again
+    (up to RECONNECT_MAX_ATTEMPTS). The macro goes back to waiting for the next mission afterwards."""
+    state["reconnecting"] = True
+    state["rc_notified"] = False
+    # Discord: tell the user (with a mention when "Mention me" is on) that the rejoin started, with the
+    # screenshot of what the macro saw when it was triggered
+    notify_reconnect_async(reason, screen)
+    try:
+        for attempt in range(1, RECONNECT_MAX_ATTEMPTS + 1):
+            reconnect_launch(reason)
+            log(f"Game loaded - waiting for the Select picture, then clicking "
+                f"{len(reconnect_steps())} spots ({reconnect_click_delay():g}s apart)")
+            if reconnect_clicks():
+                if modifiers_enabled():
+                    state["rc_mods_pending"] = True     # the first retry window after this rejoin adds the modifiers
+                log("Rejoin done - waiting for the next mission")
+                return
+            reason = "a Reconnect picture did not show"
+            if attempt < RECONNECT_MAX_ATTEMPTS:
+                log(f"Rejoining again (attempt {attempt + 1}/{RECONNECT_MAX_ATTEMPTS})")
+        log(f"Reconnect gave up after {RECONNECT_MAX_ATTEMPTS} attempts - waiting for the next mission")
+        notify_async(f"Reconnect FAILED after {RECONNECT_MAX_ATTEMPTS} attempts - please check the game.")
+    finally:
+        state["reconnecting"] = False
+        state["rc_next"] = time.time() + RECONNECT_COOLDOWN
 
 
 def tick(scan_retry=True):
@@ -2611,15 +5042,42 @@ def tick(scan_retry=True):
         if state["quit"]:
             raise SystemExit
         time.sleep(0.1)
+    if _disconnect_template is not None and not state.get("reconnecting"):
+        # Reconnect is on: three ways to rejoin - the bot command, a failsafe rescue that has not
+        # ended after RECONNECT_RESCUE_LIMIT (2 min), or the Disconnect Image
+        if state.pop("rc_request", False):
+            raise Disconnected("the bot command !reconnect was used", _reconnect_shot())
+        t0 = state.get("rescue_t0")
+        if state["rescuing"] and t0 and time.time() - t0 > RECONNECT_RESCUE_LIMIT:
+            raise Disconnected(f"the failsafe has been rescuing for {RECONNECT_RESCUE_LIMIT / 60:g} minutes",
+                               _reconnect_shot())
+        if time.time() >= state.get("rc_next", 0.0):
+            state["rc_next"] = time.time() + RECONNECT_CHECK_INTERVAL
+            _m = find_quality_template(grab_screen(), _disconnect_template, RECONNECT_THRESHOLD)
+            if _m:
+                _match, _q = _m
+                _shot = _reconnect_shot()
+                if _shot is not None:
+                    try:
+                        _cx, _cy, _score, _w, _h = _match
+                        _x1, _y1 = _cx - _w // 2, _cy - _h // 2
+                        cv2.rectangle(_shot, (_x1, _y1), (_x1 + _w, _y1 + _h), (0, 0, 255), 3)
+                        cv2.putText(_shot, f"disconnect {_score:.2f}", (_x1, max(15, _y1 - 8)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise Disconnected(screen=_shot)
     if scan_retry:
         t0 = state["mission_t0"]
         if state["debug_rescue"] and not state["rescuing"]:     # DEBUG: F3+K
             state["debug_rescue"] = False
             rescue_clicks(debug=True)
         elif (not state["rescuing"] and t0 is not None
-                and settings["family"] != "Female Raid"      # the raid has its own failsafe (raid_failsafe_*)
+                and settings["family"] not in BUILTIN_RAIDS  # a raid has its own failsafe (raid_failsafe_*)
                 and time.time() - t0 > mission_timeout()):
             rescue_clicks()
+        if _raid["active"] and not _raid["in_raid_wait"] and not state["rescuing"]:
+            raid_skip_poll()        # skip button, watched during every other raid action too
         interval = FAST_SCAN_INTERVAL if tv(settings["family"], "fast_mode") else SCAN_INTERVAL
         if time.time() - _last_scan >= interval:
             scan_for_retry()
@@ -2700,9 +5158,6 @@ def gold_mask(bgr):
     return cv2.inRange(hsv, (12, 70, 150), (40, 255, 255))
 
 
-_loot_fix_log = {"size": None}
-
-
 def scan_end_screen(quality="normal", want_loot=True, want_result=True, scan_time=None, frame=None):
     """
     Look at the end screen for a moment. Only the loot icons of the same graphics quality as
@@ -2716,10 +5171,7 @@ def scan_end_screen(quality="normal", want_loot=True, want_result=True, scan_tim
     looking at the live screen for scan_time seconds.
     """
     loot_found = {}
-    loot_sizes = {}
     result_best = {}
-    fix = bool(settings.get("fix_loot"))      # "Fix loot tracking" (Beta): loot icons at any size
-    loot_thr = relax(LOOT_THRESHOLD) - (LOOT_FIX_RELAX if fix else 0.0)
     wanted = active_loot_kinds()
     loot_tpls = ({k: t for k, t in _loot_templates.get(quality, {}).items() if k in wanted}
                  if want_loot else {})
@@ -2727,14 +5179,10 @@ def scan_end_screen(quality="normal", want_loot=True, want_result=True, scan_tim
     while True:
         screen = frame if frame is not None else grab_screen()
         for kind, tpl in loot_tpls.items():
-            if fix:
-                best, size = best_match_any_size(screen, tpl, LOOT_FIX_SCALES)
-            else:
-                best, size = best_match(screen, tpl), 1.0
-            if best and best[2] >= loot_thr:
+            best = best_match(screen, tpl)
+            if best and best[2] >= relax(image_conf(LOOT_FILES[kind], LOOT_THRESHOLD)):
                 if kind not in loot_found or best[2] > loot_found[kind][2]:
                     loot_found[kind] = best
-                    loot_sizes[kind] = size
         if _result_templates and want_result:
             mask = gold_mask(screen)
             for kind, tpl in _result_templates.items():
@@ -2749,15 +5197,9 @@ def scan_end_screen(quality="normal", want_loot=True, want_result=True, scan_tim
             break
         wait(LOOT_SCAN_STEP, scan=False)
 
-    if fix and loot_found:
-        size = loot_sizes[max(loot_found, key=lambda k: loot_found[k][2])]
-        if _loot_fix_log["size"] != size:         # log the size only when it changes
-            _loot_fix_log["size"] = size
-            log(f"Fix loot tracking: loot icons matched at size x{size:.2f}")
-
     result = None
     for kind, m in result_best.items():
-        if m[2] >= relax(RESULT_THRESHOLD) and (result is None or m[2] > result[1][2]):
+        if m[2] >= relax(image_conf(RESULT_FILES[kind], RESULT_THRESHOLD)) and (result is None or m[2] > result[1][2]):
             result = (kind, m)
 
     if SAVE_LOOT_DEBUG and (loot_found or result):
@@ -2775,8 +5217,12 @@ def scan_end_screen(quality="normal", want_loot=True, want_result=True, scan_tim
     return loot_found, result
 
 
-def record_result(result):
-    """Count the mission as completed or failed (if the text was seen)."""
+def record_result(result, counted=False):
+    """Count the mission as completed or failed (if the text was seen). counted=True: the macro
+    already added it itself (addwin / addlose)."""
+    if counted:
+        push_stats()
+        return
     if result is None:
         log("Result: not detected")
     else:
@@ -2807,17 +5253,28 @@ def wait_for_mission_start(scan_retry=True):
     """
     set_status("waiting")
     set_step(-1)
-    raid = settings["family"] == "Female Raid"
-    show("Waiting for the raid" if raid else "Waiting for the mission",
-         "Looking for the skip button / raid_start.png" if raid else "Looking for the ability 2 icon")
-    log("Waiting for the raid to start (skip button / raid_start.png)" if raid else "Waiting for the mission to start")
+    fam = settings["family"]
+    colossal = fam == "Colossal Raid"
+    raid = raid_counting()
+    if colossal:
+        show("Waiting for the raid", "Looking for the skip button")
+        log("Waiting for the raid to start (skip button)")
+    else:
+        show("Waiting for the raid" if raid else "Waiting for the mission",
+             "Looking for the skip button / raid_start.png" if raid else "Looking for the ability 2 icon")
+        log("Waiting for the raid to start (skip button / raid_start.png)" if raid
+            else "Waiting for the mission to start")
     while True:
         tick(scan_retry=scan_retry)
         if state["manual_start"]:
             state["manual_start"] = False
             return
-        fast = tv(settings["family"], "fast_mode")
+        fast = tv(fam, "fast_mode")
         if start_marker_visible():
+            if colossal:
+                _raid["pending_start_skip"] = True
+                log("Raid started (skip button seen)")
+                return
             if raid:
                 log("Raid started (skip button or raid_start.png seen)")
                 return
@@ -2867,7 +5324,8 @@ def buy_time_until_ability4_ready():
         if _shiki_ability4_icon and now >= next_look:
             next_look = now + tv("Shiki", "icon_interval")
             if find_quality_template(grab_screen(), _shiki_ability4_icon,
-                                     tv("Shiki", "icon_threshold")) is not None:
+                                     image_conf(SHIKI_ABILITY4_FILE,
+                                                tv("Shiki", "icon_threshold"))) is not None:
                 log("Shiki ability 4 icon seen")
                 return True
         detail(f"Strafing {KEY_STRAFE.upper()}... ability 4 ready in {remaining:.0f}s")
@@ -2890,7 +5348,7 @@ def spam_key_for(key, seconds, interval, label):
         wait(min(interval, max(remaining, 0.01)))
 
 
-def spam_recorded_dash(key, seconds):
+def spam_recorded_dash(key, seconds, tight=False):
     """The movement (every config): Space pressed over and over with the timings of a recorded macro
     (each press held ~65-90 ms, ~50-80 ms between presses)."""
     end = time.time() + seconds
@@ -2906,7 +5364,10 @@ def spam_recorded_dash(key, seconds):
             pydirectinput.keyUp(key)
         if time.time() >= end:      # last press done: no trailing gap, move on at once
             return
-        wait(random.uniform(*tv("Movement", "dash_gap")), scan=False)
+        gap = random.uniform(*tv("Movement", "dash_gap"))
+        if tight and end - time.time() <= gap:   # custom macros: the next press would not fit, so
+            return                               # finish now instead of waiting the gap out
+        wait(gap, scan=False)
 
 
 def shift_sequence(fam=None):
@@ -2989,8 +5450,10 @@ def raid_find(kind, screen):
     tpl = _raid_templates.get(kind)
     if not tpl:
         return None
-    thr = {"skip": RAID_SKIP_THRESHOLD, "finish": RAID_FINISH_THRESHOLD,
-           "heatwave": RAID_HEATWAVE_THRESHOLD, "start": RAID_START_THRESHOLD}[kind]
+    thr = {"skip": image_conf(RAID_SKIP_FILE, RAID_SKIP_THRESHOLD),
+           "finish": image_conf(RAID_FINISH_FILE, RAID_FINISH_THRESHOLD),
+           "heatwave": image_conf(RAID_HEATWAVE_FILE, RAID_HEATWAVE_THRESHOLD),
+           "start": image_conf(RAID_START_FILE, RAID_START_THRESHOLD)}[kind]
     hit = find_quality_template(screen, tpl, thr)
     return hit[0] if hit else None
 
@@ -3000,9 +5463,11 @@ def raid_skip_visible():
 
 
 def start_marker_visible():
-    """The thing that tells a new mission / raid has started: the ability 2 icon, or for Female Raid
-    the skip button or raid_start.png (whichever shows up first marks the raid's start)."""
-    if settings["family"] == "Female Raid":
+    """The thing that tells a new mission / raid has started: the ability 2 icon, for Female Raid
+    the skip button or raid_start.png, for Colossal Raid the skip button."""
+    if settings["family"] == "Colossal Raid":
+        return raid_find("skip", grab_screen()) is not None
+    if raid_counting():
         screen = grab_screen()
         return raid_find("skip", screen) is not None or raid_find("start", screen) is not None
     return icon_visible()
@@ -3032,7 +5497,101 @@ class RaidFinished(Exception):
 
 _raid = {"skips": 0, "skip_visible": False, "last_look": 0.0, "heatwave": False,
          "next_a1": None, "start_seen": False, "step": -1, "title": "Raid", "detail": "",
-         "seq_done_t": None}     # when the shifting + waiting sequence ended (raid failsafe timer)
+         "seq_done_t": None,     # when the shifting + waiting sequence ended (raid failsafe timer)
+         "active": False, "in_raid_wait": False, "last_skip_look": 0.0,
+         "pending_start_skip": False, "skip2": False}
+_skip_spam = {"until": 0.0, "thread": None}
+
+
+def _skip_spam_worker():
+    """Background E presses, so the skip spam overlaps whatever the macro is doing meanwhile."""
+    while time.time() < _skip_spam["until"] and not state["quit"]:
+        if state["paused"] or state["rescuing"]:
+            time.sleep(0.05)
+            continue
+        try:
+            pydirectinput.keyDown(KEY_RAID_SKIP)
+            time.sleep(random.uniform(0.03, 0.06))
+            pydirectinput.keyUp(KEY_RAID_SKIP)
+        except Exception:  # noqa: BLE001
+            pass
+        if settings["family"] == "Colossal Raid":
+            gap = tv("Colossal Raid", "spam_interval")
+        else:
+            gap = tv("Female Raid", "skip_spam_interval")
+        time.sleep(max(0.02, gap))
+    _skip_spam["thread"] = None
+
+
+def raid_skip_e_spam(seconds):
+    """Spam E for `seconds` from now (a new sighting restarts / extends the time)."""
+    _skip_spam["until"] = time.time() + seconds
+    th = _skip_spam["thread"]
+    if th is None or not th.is_alive():
+        th = threading.Thread(target=_skip_spam_worker, daemon=True)
+        _skip_spam["thread"] = th
+        th.start()
+
+
+def raid_skip_handle(screen):
+    """The skip button check (used by raid_watch and, during other actions, by tick). Returns True
+    while the button is on screen. E is spammed in the background for the E spam time (3s); a skip
+    button counts once per time it shows up."""
+    if not raid_find("skip", screen):
+        _raid["skip_visible"] = False
+        return False
+    new = not _raid["skip_visible"]
+    _raid["skip_visible"] = True
+    if new:
+        _raid["skips"] += 1
+        _raid["start_seen"] = True          # the first skip starts the buffs
+        n = _raid["skips"]
+        e_time = RAID_SKIP_FIRST_SPAM_TIME if n == 1 else tv("Female Raid", "skip_spam_time")
+        raid_skip_e_spam(e_time)            # once per sighting (the first skip: 0.5s, the rest: 2s)
+        log(f"Skip button seen (no. {n}) - spamming {KEY_RAID_SKIP.upper()} for {e_time:g}s")
+        if n == 2:
+            raid_phase(2, "Killing Eren", "Skip no. 2")
+        if n == int(tv("Female Raid", "skip_number")):
+            show("Ability 3", f"Skip no. {n}: ability 3 once")
+            log(f"Skip no. {n}: ability 3 once")
+            tap(KEY_ABILITY_2ND)
+            _raid["heatwave"] = True
+            raid_phase(3, "Killing Female titan", f"Skip no. {n}: waiting for heatwave")
+            log(f"Skip no. {n}: waiting for heatwave.png (then ability 1)")
+    return True
+
+
+def colossal_skip_handle(screen):
+    """Colossal Raid: every new skip button spams E. The first one started the raid; the second
+    one arms the hold-W sequence. A button that stays on screen counts once."""
+    if not raid_find("skip", screen):
+        _raid["skip_visible"] = False
+        return False
+    new = not _raid["skip_visible"]
+    _raid["skip_visible"] = True
+    if new:
+        _raid["skips"] += 1
+        n = _raid["skips"]
+        e_time = tv("Colossal Raid", "e_time")
+        raid_skip_e_spam(e_time)
+        log(f"Skip button seen (no. {n}) - spamming {KEY_RAID_SKIP.upper()} for {e_time:g}s")
+        if n == 2:
+            _raid["skip2"] = True
+            log("Skip no. 2 - holding W once the opening is done")
+    return True
+
+
+def raid_skip_poll():
+    """tick() calls this during every raid action, so the skip button is noticed in time."""
+    now = time.time()
+    if now - max(_raid["last_skip_look"], _raid["last_look"]) < RAID_LOOK_INTERVAL:
+        return
+    _raid["last_skip_look"] = now
+    screen = grab_screen()
+    if settings["family"] == "Colossal Raid":
+        colossal_skip_handle(screen)
+    else:
+        raid_skip_handle(screen)
 
 
 def raid_trigger_failsafe(reason):
@@ -3058,7 +5617,9 @@ def raid_failsafe_time_check():
 
 def raid_phase(step, title, detail_text=""):
     """Move the status card to a raid step (0-5). It never goes back to an earlier step; the same
-    step may get a new title."""
+    step may get a new title. Colossal Raid keeps its own steps."""
+    if settings["family"] == "Colossal Raid":
+        return
     if step < _raid["step"]:
         return
     _raid.update(step=step, title=title, detail=detail_text)
@@ -3087,21 +5648,23 @@ def raid_wait_finish_button(timeout):
         wait(RAID_FINISH_LOOK, scan=True)
 
 
-def raid_finish(match):
+def raid_finish(match, phase=True):
     """The finish button is on screen: chest 1 (clicked over and over), wait until the finish button
     shows up again (= the chest is open), chest 2 (if on) the same, then the finish button is
     clicked over and over. The retry button that shows up afterwards is
     clicked by the normal retry handling."""
     cx, cy, _score, tw, th = match
-    t = lambda key: tv("Female Raid", key)    # noqa: E731
+    section = raid_timing_section()
+    t = lambda key: tv(section, key)    # noqa: E731
     log("Finish button seen")
-    raid_phase(4, "Opening chests", "Finish button seen")
+    if phase:                       # (openchest() in a custom macro has no raid steps)
+        raid_phase(4, "Opening chests", "Finish button seen")
     for n, key in ((1, "chest1"), (2, "chest2")):
         if n == 2 and not t("open_chest2"):
             continue
         spot = t(key)
         if spot is None:
-            log(f"WARNING: Female Raid - Chest {n} coordinate is not set, not opening it")
+            log(f"WARNING: {section} - Chest {n} coordinate is not set, not opening it")
             continue
         log(f"Opening chest {n} at {spot[0]}, {spot[1]}")
         show("Opening chests", f"Clicking chest {n}")
@@ -3120,6 +5683,19 @@ def raid_finish(match):
                     jitter=max(1, int(min(tw, th) * _scale) // 6))
 
 
+def raid_watch_finish():
+    """One look for the finish button only (Colossal Raid, after its timed opening). Chests + the
+    finish click are the same as Female Raid. Raises RaidFinished once that click is done."""
+    now = time.time()
+    if now - _raid["last_look"] < RAID_LOOK_INTERVAL:
+        return
+    _raid["last_look"] = now
+    fin = raid_find("finish", grab_screen())
+    if fin:
+        raid_finish(fin)
+        raise RaidFinished
+
+
 def raid_watch(force=False):
     """One look at the screen (every RAID_LOOK_INTERVAL, or at once with force). The skip button is
     checked first so its E presses start right away:
@@ -3133,62 +5709,49 @@ def raid_watch(force=False):
         return
     _raid["last_look"] = now
     screen = grab_screen()
-    if not _raid["start_seen"] and "start" in _raid_templates and raid_find("start", screen):
-        _raid["start_seen"] = True
-        log("raid_start.png seen")
-    if raid_find("skip", screen):
-        new = not _raid["skip_visible"]
-        _raid["skip_visible"] = True
-        if new:
-            _raid["skips"] += 1
-            if "start" not in _raid_templates:      # no raid_start.png: the first skip starts the buffs
-                _raid["start_seen"] = True
-            log(f"Skip button seen (no. {_raid['skips']})")
-            if _raid["skips"] == 2:
-                raid_phase(2, "Killing Eren", "Skip no. 2")
-        n = _raid["skips"]
-        e_time = tv("Female Raid", "skip_spam_time")
-        show("Skip", f"Spamming {KEY_RAID_SKIP.upper()} for {e_time:g}s (skip no. {n})")
-        spam_key_for(KEY_RAID_SKIP, e_time, tv("Female Raid", "skip_spam_interval"),
-                     KEY_RAID_SKIP.upper())
-        if new and n == int(tv("Female Raid", "skip_number")):
-            show("Ability 3", f"Skip no. {n}: ability 3 once")
-            log(f"Skip no. {n}: ability 3 once")
-            tap(KEY_ABILITY_2ND)
-            _raid["heatwave"] = True
-            raid_phase(3, "Killing Female titan", f"Skip no. {n}: waiting for heatwave")
-            log(f"Skip no. {n}: waiting for heatwave.png (then ability 1)")
+    _raid["last_skip_look"] = now
+    if raid_skip_handle(screen):
         raid_back_to_phase()
-        return
-    _raid["skip_visible"] = False
     fin = raid_find("finish", screen)
     if fin:
         raid_finish(fin)
         raise RaidFinished
     if (_raid["heatwave"]                      # armed by the 3rd skip, stays armed
-            and (_raid["next_a1"] is None or time.time() >= _raid["next_a1"])
             and raid_find("heatwave", screen)):
         log("Heatwave seen")
         raid_ability1_burst()
-    elif (_raid["seq_done_t"] is not None and not state["rescuing"]
-            and "start" in _raid_templates and raid_find("start", screen)):
-        log("raid_start.png seen again after the shifting + waiting sequence")
-        raid_trigger_failsafe("raid_start.png seen")
 
 
 def raid_ability1_burst():
-    """Ability 4 once, then spam ability 1 (the heatwave). The 4 -> 3 -> 2 cycle waits meanwhile.
-    Seeing heatwave.png again later does it again, but not before the cooldown (Edit configs:
-    'Pause before it can repeat') has passed, so a heatwave that stays on screen isn't spammed forever."""
-    hw = tv("Female Raid", "heatwave_time")
+    """Ability 4 once, then spam ability 1 for as long as heatwave.png stays on screen. Nothing
+    else is done meanwhile (no skip handling, no ability cycle) - only stop / pause / the retry
+    button and the raid failsafe keep working. When the heatwave is gone the raid goes on."""
+    _skip_spam["until"] = 0.0                       # drop any E spam still running
+    interval = tv("Female Raid", "heatwave_interval")
     show("Ability 1", "Ability 4 once, then ability 1")
     log("Ability 4 once")
     tap(KEY_ABILITY_3RD)
-    show("Ability 1", f"Spamming ability 1 for {hw:g}s")
-    log(f"Ability 1 spam for {hw:g}s")
-    spam_key_for(KEY_GRAB, hw, tv("Female Raid", "heatwave_interval"), "ability 1")
-    rep_after = tv("Female Raid", "heatwave_repeat")
-    _raid["next_a1"] = time.time() + rep_after if rep_after > 0 else None
+    log("Spamming ability 1 while the heatwave is visible")
+    _raid["in_raid_wait"] = True                    # tick() must not look for the skip button now
+    t_start = time.time()
+    misses = 0
+    try:
+        while True:
+            show("Ability 1", f"Spamming ability 1 while the heatwave is visible "
+                              f"({time.time() - t_start:.0f}s)")
+            if raid_find("heatwave", grab_screen()):
+                misses = 0
+                tap(KEY_GRAB)
+            else:
+                misses += 1
+                if misses >= 2:                     # gone on two looks in a row
+                    break
+            wait(max(0.02, interval))
+            raid_failsafe_time_check()
+    finally:
+        _raid["in_raid_wait"] = False
+    log(f"Heatwave gone after {time.time() - t_start:.1f}s - ability 1 spam stopped")
+    _raid["next_a1"] = None
     raid_back_to_phase()
 
 
@@ -3196,7 +5759,11 @@ def raid_wait(seconds):
     """wait() that also keeps an eye on the skip / finish button."""
     end = time.time() + seconds
     while True:
-        tick()
+        _raid["in_raid_wait"] = True        # raid_watch() below looks for the skip button itself
+        try:
+            tick()
+        finally:
+            _raid["in_raid_wait"] = False
         raid_watch()
         raid_failsafe_time_check()
         remaining = end - time.time()
@@ -3223,20 +5790,25 @@ def raid_sequence():
     "escape grab" key in Settings > Keybinds - the same key in the game.) Every number is in Edit configs."""
     t = lambda key: tv("Female Raid", key)    # noqa: E731
     raid_phase(0, "Using buffs", "Ability 1")
-    log("Ability 1")
-    tap(KEY_GRAB)
+    log(f"Ability 1 spam for {t('open_a1_time'):g}s")
+    raid_spam(KEY_GRAB, t("open_a1_time"), t("a1_interval"), "ability 1")
     log(f"Ability 3 spam for {t('a3_time'):g}s")
     raid_spam(KEY_ABILITY_2ND, t("a3_time"), t("a3_interval"), "ability 3")
     log(f"Ability 5 spam for {t('a5_time'):g}s")
     raid_spam(KEY_ABILITY_LAST, t("a5_time"), t("a5_interval"), "ability 5")
-    log(f"Waiting {t('wait_time'):g}s")
+    log(f"Waiting {t('wait_time'):g}s (ability 5 keeps spamming for the first {t('a5_extra'):g}s)")
     end = time.time() + t("wait_time")
+    extra_end = time.time() + t("a5_extra")   # still pressing 5 during the first seconds of the wait
     while True:
         remaining = end - time.time()
         if remaining <= 0:
             break
         raid_phase(1, "Shifting", f"Waiting... {remaining:.0f}s")
-        raid_wait(min(0.5, remaining))
+        if time.time() < extra_end:
+            tap(KEY_ABILITY_LAST)
+            raid_wait(min(t("a5_interval"), remaining))
+        else:
+            raid_wait(min(0.5, remaining))
     _raid["seq_done_t"] = time.time()     # shifting + waiting is done: the raid failsafe timer starts
     log(f"Shifting + waiting done - raid failsafe in {RAID_FAILSAFE_AFTER_SEQUENCE / 60:g} min")
     raid_phase(1, "Killing Female titan", "Ability 1 spam")
@@ -3261,38 +5833,296 @@ def raid_routine():
     usual)."""
     _raid.update(skips=0, skip_visible=False, last_look=0.0, heatwave=False, next_a1=None,
                  start_seen=False, step=-1, seq_done_t=None, title="Raid started",
-                 detail="Waiting for raid_start.png")
+                 detail="Waiting for the first skip")
     log("Female Raid: raid started")
     show(_raid["title"], _raid["detail"])
+    _raid["active"] = True
+    _skip_spam["until"] = 0.0
     try:
-        raid_watch(force=True)          # E if the skip button is what started the raid
-        while not _raid["start_seen"]:  # the buffs wait for raid_start.png
-            raid_wait(0.05)
-        log("Raid start seen - using buffs")
-        raid_sequence()                 # never returns by itself
-    except RaidFinished:
-        pass
-    show("Opening chests", "Finish clicked - waiting for the retry button")
+        try:
+            raid_watch(force=True)          # E if the skip button is what started the raid
+            while not _raid["start_seen"]:  # the buffs wait for the first skip
+                raid_wait(0.05)
+            log("First skip seen - using buffs")
+            raid_sequence()                 # never returns by itself
+        except RaidFinished:
+            pass
+        _raid["active"] = False             # finished: no more skip polling
+        _skip_spam["until"] = 0.0
+        show("Opening chests", "Finish clicked - waiting for the retry button")
+        while True:
+            wait(0.2)
+    finally:
+        _raid["active"] = False             # retry / stop: the raid is over
+        _skip_spam["until"] = 0.0
+
+
+def colossal_wait(seconds):
+    """wait() during Colossal Raid. The retry button ends the raid (stop / pause still work)
+    and the skip button is watched the whole time."""
+    end = time.time() + seconds
     while True:
-        wait(0.2)
+        tick()
+        if _raid.get("watch_finish"):       # the final ability 4 -> 5 loop: finish button too
+            raid_watch_finish()
+        raid_failsafe_time_check()
+        remaining = end - time.time()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.05, remaining))
+
+
+def colossal_spam(key, seconds, interval, label, on_first=None, click_spot=None):
+    """Spam one key for `seconds`. `on_first` runs once, just after the first press.
+    `click_spot` = (x, y): that screen spot is clicked along with every press (aim spam)."""
+    first = True
+    if click_spot is not None:
+        colossal_aim_move(click_spot)       # mouse on the spot before the first click
+    end = time.time() + seconds
+    while True:
+        remaining = end - time.time()
+        if remaining <= 0:
+            return
+        detail(f"Spamming {label}... {remaining:.0f}s left")
+        tap(key)
+        if click_spot is not None:
+            colossal_aim_click(click_spot)
+        if first:
+            first = False
+            if on_first:
+                on_first()
+        colossal_wait(min(interval, max(remaining, 0.01)))
+
+
+def colossal_aim_move(spot):
+    """Move the mouse onto the aim spot first (a real mouse move, like the other clicks), so the
+    clicks that follow land there."""
+    pydirectinput.moveTo(int(spot[0]), int(spot[1]))
+    wait(0.08, scan=False)
+    pydirectinput.moveRel(1, 0)
+    wait(0.05, scan=False)
+    pydirectinput.moveTo(int(spot[0]), int(spot[1]))
+
+
+def colossal_aim_click(spot):
+    """One aim click: the mouse is moved onto the spot first, then clicked."""
+    pydirectinput.moveTo(int(spot[0]), int(spot[1]))
+    pydirectinput.click()
+
+
+def colossal_adjust_aim(spot, interval):
+    """Spam-click the aim spot for exactly COLOSSAL_AIM_TIME seconds (no more, no less)."""
+    log("Adjusting Aim")
+    detail("Adjusting Aim")
+    end = time.time() + COLOSSAL_AIM_TIME
+    while time.time() < end:
+        colossal_aim_click(spot)
+        colossal_wait(min(interval, max(end - time.time(), 0.0)))
+
+
+def colossal_shifting(t, iv):
+    """The shift: wait `wait_after_a5` seconds. 1s after ability 5 is done (the shift start) the
+    aim spot is spam-clicked for exactly 1.3s ("Adjusting Aim")."""
+    total = t("wait_after_a5")
+    spot = t("aim")
+    log(f"Shifting for {total:g}s")
+    begin = time.time()
+    end = begin + total
+    aim_placed = False
+    aim_done = False
+    while True:
+        now = time.time()
+        remaining = end - now
+        if remaining <= 0:
+            return
+        show("Shifting", f"Shifting... {remaining:.0f}s")
+        if spot is not None and not aim_done:
+            if not aim_placed and now - begin >= COLOSSAL_AIM_DELAY - COLOSSAL_AIM_MOVE_LEAD:
+                colossal_aim_move(spot)         # mouse on the spot just before the clicks start
+                aim_placed = True
+                continue
+            if aim_placed and time.time() - begin >= COLOSSAL_AIM_DELAY:
+                colossal_adjust_aim(spot, iv)
+                aim_done = True
+                continue
+        colossal_wait(min(0.02, remaining))
+
+
+def colossal_note_start_skip(t):
+    """The skip button that started the raid is skip no. 1, and E is spammed for it."""
+    started = _raid.pop("pending_start_skip", False)
+    if not (started or raid_skip_visible()):
+        return
+    _raid["skips"] = 1
+    _raid["skip_visible"] = True   # same sighting until a later look misses it
+    e_time = t("e_time")
+    raid_skip_e_spam(e_time)
+    log(f"Skip button seen (no. 1) - spamming {KEY_RAID_SKIP.upper()} for {e_time:g}s")
+
+
+def colossal_shifted_2_then_1(t, iv):
+    """Shifted ability 2, the wait after it, then shifted ability 1 (no aim clicking here)."""
+    show("Shifted ability 2", f"Spamming shifted ability 2 for {t('a2_time'):g}s")
+    log(f"Shifted ability 2 spam for {t('a2_time'):g}s")
+    colossal_spam(KEY_ABILITY_1ST, t("a2_time"), iv, "shifted ability 2")
+    show("Shifted ability 2", f"Waiting {t('wait_after_a2'):g}s")
+    log(f"Waiting {t('wait_after_a2'):g}s after shifted ability 2")
+    colossal_wait(t("wait_after_a2"))
+    show("Shifted ability 1", f"Spamming shifted ability 1 for {t('a1_time'):g}s")
+    log(f"Shifted ability 1 spam for {t('a1_time'):g}s")
+    colossal_spam(KEY_GRAB, t("a1_time"), iv, "shifted ability 1")
+
+
+def colossal_after_skip2(t, iv):
+    """2nd skip: hold W for 2.6s, then shifted ability 4, ability 2, ability 4, ability 5, ability 3."""
+    set_step(COLOSSAL_STEP_AFTER_SKIP2)
+    show("Holding W", f"Holding W for {t('w_hold'):g}s")
+    log(f"Holding {COLOSSAL_FORWARD_KEY.upper()} for {t('w_hold'):g}s")
+    pydirectinput.keyDown(COLOSSAL_FORWARD_KEY)
+    try:
+        colossal_wait(t("w_hold"))
+    finally:
+        pydirectinput.keyUp(COLOSSAL_FORWARD_KEY)
+    log(f"Released {COLOSSAL_FORWARD_KEY.upper()}")
+
+    show("Shifted ability 4", f"Spamming shifted ability 4 for {t('s4_time'):g}s")
+    log(f"Shifted ability 4 spam for {t('s4_time'):g}s")
+    colossal_spam(KEY_ABILITY_3RD, t("s4_time"), iv, "shifted ability 4")
+
+    show("Ability 2", f"Spamming ability 2 for {t('a2_after'):g}s")
+    log(f"Ability 2 spam for {t('a2_after'):g}s")
+    colossal_spam(KEY_ABILITY_1ST, t("a2_after"), iv, "ability 2")
+
+    show("Ability 4", f"Spamming ability 4 for {t('a4_time'):g}s")
+    log(f"Ability 4 spam for {t('a4_time'):g}s")
+    colossal_spam(KEY_ABILITY_3RD, t("a4_time"), iv, "ability 4")
+
+    show("Ability 5", f"Spamming ability 5 for {t('a5_after'):g}s")
+    log(f"Ability 5 spam for {t('a5_after'):g}s")
+    colossal_spam(KEY_ABILITY_LAST, t("a5_after"), iv, "ability 5")
+
+    show("Ability 3", f"Spamming ability 3 for {t('a3_final'):g}s")
+    log(f"Ability 3 spam for {t('a3_final'):g}s")
+    colossal_spam(KEY_ABILITY_2ND, t("a3_final"), iv, "ability 3")
+
+
+def colossal_routine():
+    """Colossal Raid. The raid starts when the skip button is seen (see wait_for_mission_start).
+    Then: ability 3, ability 5, shifting (aim spot spam-clicked), shifted ability 3 (aim spot
+    spam-clicked), shifted ability 2, shifted ability 1. Every later skip spams E. After the 2nd skip:
+    hold W, shifted ability 4, ability 2, ability 4, ability 5, ability 3, then ability 4 -> ability 5
+    over and over. The retry button is the end.
+    Chests, loot and the ending retry are Female Raid's."""
+    t = lambda key: tv("Colossal Raid", key)    # noqa: E731
+    iv = t("spam_interval")
+    manual = not _raid.get("pending_start_skip", False)
+    if manual:
+        _raid.update(skips=1, skip_visible=True, last_look=0.0, heatwave=False, next_a1=None,
+                     start_seen=True, step=-1, seq_done_t=None, title="Raid started",
+                     detail="Ability 3", in_raid_wait=False, skip2=False)
+        log("Colossal Raid: raid started (manual - first skip assumed seen)")
+    else:
+        _raid.update(skips=1, skip_visible=True, last_look=0.0, heatwave=False, next_a1=None,
+                     start_seen=True, step=-1, seq_done_t=None, title="Raid started",
+                     detail="Ability 3", in_raid_wait=False, skip2=False)
+        _skip_spam["until"] = 0.0
+        e_time = t("e_time")
+        raid_skip_e_spam(e_time)
+        log(f"Skip button seen (no. 1) - spamming {KEY_RAID_SKIP.upper()} for {e_time:g}s")
+        log("Colossal Raid: raid started (auto - first skip seen)")
+    _raid["active"] = True
+    try:
+        try:
+            pass
+
+            set_step(COLOSSAL_STEP_BUFFS)
+            show("Wait", f"Waiting {t('wait_before_a3'):g}s before ability 3")
+            log(f"Waiting {t('wait_before_a3'):g}s before ability 3")
+            colossal_wait(t("wait_before_a3"))
+            show("Ability 3", f"Spamming ability 3 for {t('a3_time'):g}s")
+            log(f"Ability 3 spam for {t('a3_time'):g}s")
+            colossal_spam(KEY_ABILITY_2ND, t("a3_time"), iv, "ability 3")
+
+            show("Ability 5", f"Spamming ability 5 for {t('a5_time'):g}s")
+            log(f"Ability 5 spam for {t('a5_time'):g}s")
+            colossal_spam(KEY_ABILITY_LAST, t("a5_time"), iv, "ability 5")
+
+            set_step(COLOSSAL_STEP_SHIFT)
+            colossal_shifting(t, iv)
+            _raid["seq_done_t"] = time.time()
+            log(f"Shifting done - raid failsafe in {RAID_FAILSAFE_AFTER_SEQUENCE / 60:g} min")
+
+            set_step(COLOSSAL_STEP_SHIFTED)
+            show("Shifted ability 3", f"Spamming shifted ability 3 for {t('a3_again'):g}s")
+            log(f"Shifted ability 3 spam for {t('a3_again'):g}s")
+            colossal_spam(KEY_ABILITY_2ND, t("a3_again"), iv, "shifted ability 3")
+
+            show("Shifted ability 2", f"Waiting {t('wait_before_a2'):g}s")
+            log(f"Waiting {t('wait_before_a2'):g}s before shifted ability 2")
+            colossal_wait(t("wait_before_a2"))
+
+            colossal_shifted_2_then_1(t, iv)
+
+            if not _raid["skip2"]:
+                show("Waiting", "Waiting for the 2nd skip")
+                log("Waiting for the 2nd skip")
+                while not _raid["skip2"]:
+                    raid_watch_finish()
+                    colossal_wait(RAID_LOOP_DELAY)
+            colossal_after_skip2(t, iv)
+
+            log("2nd skip steps done - ability 4 -> ability 5 over and over until retry "
+                "(the finish button is watched meanwhile)")
+            _raid["watch_finish"] = True
+            while True:
+                set_step(COLOSSAL_STEP_REPEAT)
+                show("Ability 4", f"Spamming ability 4 for {t('loop_a4_time'):g}s (repeating)")
+                log(f"Ability 4 spam for {t('loop_a4_time'):g}s (repeat)")
+                colossal_spam(KEY_ABILITY_3RD, t("loop_a4_time"), iv, "ability 4")
+                set_step(COLOSSAL_STEP_REPEAT)
+                show("Ability 5", f"Spamming ability 5 for {t('loop_a5_time'):g}s (repeating)")
+                log(f"Ability 5 spam for {t('loop_a5_time'):g}s (repeat)")
+                colossal_spam(KEY_ABILITY_LAST, t("loop_a5_time"), iv, "ability 5")
+                colossal_wait(RAID_LOOP_DELAY)      # never a hot loop, even with 0s times
+        except RaidFinished:
+            set_step(COLOSSAL_STEP_NAMES.index("Opening chests"))
+        _raid["watch_finish"] = False
+        _raid["active"] = False
+        _skip_spam["until"] = 0.0
+        show("Opening chests", "Finish clicked - waiting for the retry button")
+        while True:
+            wait(0.2)
+    finally:
+        _raid["watch_finish"] = False
+        _raid["active"] = False
+        _raid["in_raid_wait"] = False
+        _raid["pending_start_skip"] = False
+        _raid["skip2"] = False
+        _skip_spam["until"] = 0.0
 
 
 def warn_raid_config():
-    """Console warnings when Female Raid is the picked config and a chest spot is missing."""
-    if settings["family"] != "Female Raid":
+    """Console warnings when a built-in raid is picked and a chest (or the aim spot) is missing."""
+    fam = settings["family"]
+    if fam not in BUILTIN_RAIDS:
         return
-    if tv("Female Raid", "chest1") is None:
-        log("WARNING: Female Raid - Chest 1 coordinate is not set! "
+    if tv(fam, "chest1") is None:
+        log(f"WARNING: {fam} - Chest 1 coordinate is not set! "
             "Set it in Settings > Configs > Chest locations.")
-    if tv("Female Raid", "open_chest2") and tv("Female Raid", "chest2") is None:
-        log("WARNING: Female Raid - 'Open chest 2' is on but the Chest 2 coordinate is not set.")
+    if tv(fam, "open_chest2") and tv(fam, "chest2") is None:
+        log(f"WARNING: {fam} - 'Open chest 2' is on but the Chest 2 coordinate is not set.")
+    if fam == "Colossal Raid" and tv(fam, "aim") is None:
+        log("WARNING: Colossal Raid - aim coordinate is not set! "
+            "Set it in Settings > Configs > Chest locations.")
 
 
 def run_mission():
     state["manual_start"] = False   # a mission is running now: forget any leftover F8 press
     state["mission_t0"] = time.time()   # for the stuck-mission rescue (failsafe time)
     state["rescued"] = False
-    counters()[0]["missions"] += 1
+    state.pop("macro_loot", None)   # what trackloot() / addwin() / addlose() of a custom macro
+    state.pop("macro_result", None)  # counted in this run (so the retry handling skips it)
+    counters()[0]["missions"] += 1  # a mission - or a raid (Female Raid / custom type: raid)
     push_stats()
     ev.put(("mission_started",))
     set_status("running")
@@ -3306,8 +6136,14 @@ def run_mission():
         log("Fix shift lock: ctrl pressed once")
         fix_shift_lock(lambda: tick(scan_retry=False))
 
+    if fam == "Colossal Raid":
+        colossal_routine()      # never returns: ends with RetryFound / stop
+
     if fam == "Female Raid":
         raid_routine()          # never returns: ends with RetryFound / stop
+
+    if is_custom(fam):
+        custom_routine()        # your own .ymir macro; never returns: ends with RetryFound / stop
 
     if tv("Movement", "look_up"):
         show("Looking up", "ctrl, mouse up, ctrl")
@@ -3334,7 +6170,7 @@ def run_mission():
     spam_recorded_dash(KEY_DASH, dash_time)
 
     set_step(2)
-    if not blood:       # Blood Awakening goes from the dash straight into its strafing (no delay)
+    if not (blood or universal):   # Blood Awakening and Universal go from the dash straight on (no strafe)
         show("Strafe", f"Double-tap {KEY_STRAFE.upper()}")
         double_tap(KEY_STRAFE)
         wait(tv(fam, "after_strafe"), scan=False)
@@ -3429,7 +6265,7 @@ def _log_overrides():
 
 def macro_main():
     global _sct, _monitor, _scale, _retry_template, _start_template, _grab_template
-    global _shiki_ability4_icon
+    global _shiki_ability4_icon, _disconnect_template
     try:
         _scale = _screen_scale()     # the user's own pictures (asset_override) are scaled with it
         _log_overrides()
@@ -3447,21 +6283,39 @@ def macro_main():
             try:
                 _raid_templates[kind] = load_quality_templates(filename)
             except FileNotFoundError:
-                if settings["family"] == "Female Raid":
-                    log(f"Female Raid: {filename} not found - add it in Settings > Configs > "
-                        "Fix image detection (the raid can't work without it)")
+                pass            # a missing picture is not logged
+        _disconnect_template = None
+        _reconnect_images.clear()
+        state["rc_next"] = 0.0
+        state["rc_request"] = False
+        state["rc_mods_pending"] = False
+        state["rescue_t0"] = None
+        if settings["reconnect"]["enabled"] and reconnect_missing():
+            log("Reconnect is switched on but not complete for this macro (still needed: "
+                + ", ".join(reconnect_missing()) + ") - it stays off")
+        elif settings["reconnect"]["enabled"]:
+            try:
+                for kind, filename in RECONNECT_IMAGE_FILES.items():
+                    _reconnect_images[kind] = load_quality_templates(filename)
+                _disconnect_template = load_quality_templates(RECONNECT_IMAGE_FILE)
+                log(f"Reconnect is ON ({reconnect_macro_tab()} coordinates): rejoining game "
+                    f"{ROBLOX_GAME_ID} on a disconnect, a failsafe longer than "
+                    f"{RECONNECT_RESCUE_LIMIT / 60:g} min, or !reconnect")
+            except FileNotFoundError:
+                _reconnect_images.clear()
+                log("Reconnect: one of its pictures could not be loaded - it stays off")
         _grab_template = None
         if GRAB_ENABLED:
             try:
                 _grab_template = red_mask(load_template(GRAB_FILE))
             except FileNotFoundError:
-                log(f"Grab: {GRAB_FILE} not found - grab detection is off")
+                pass            # a missing picture is not logged
         _result_templates.clear()
         for kind, filename in RESULT_FILES.items():
             try:
                 _result_templates[kind] = gold_mask(load_template(filename))
             except FileNotFoundError:
-                log(f"Result: {filename} not found - skipping {kind}")
+                pass            # a missing picture is not logged
         _loot_templates.clear()
         if LOOT_ENABLED:
             for quality, folder in (("normal", ""), ("low", LOW_FOLDER)):
@@ -3475,10 +6329,7 @@ def macro_main():
                                 os.path.exists(asset_path(os.path.join(LOW_FOLDER, f)))
                                 for f in LOOT_FILES.values()):
                             tag = "" if quality == "normal" else " (low quality)"
-                            if kind in active_loot_kinds():
-                                log(f"Loot{tag}: {filename} not found - skipping {kind}")
-        if LOOT_ENABLED and settings.get("fix_loot"):
-            log("Fix loot tracking (Beta) is ON: loot icons are looked for at any size")
+                            pass            # a missing picture is not logged
         log("Started. Click into Roblox; the routine starts when the mission begins.")
         warn_raid_config()
 
@@ -3495,88 +6346,103 @@ def macro_main():
             after_retry = False
             while True:
                 try:
-                    if need_start:
-                        # right after a retry click: do nothing until the next
-                        # mission starts (no retry scanning, no clicks, no keys)
-                        wait_for_mission_start(scan_retry=not after_retry)
-                        need_start = False
-                        after_retry = False
-                    run_mission()
-                except RetryFound as r:
-                    mission_t0 = state["mission_t0"]
-                    state["mission_t0"] = None     # the mission is over (no rescue needed)
-                    mission_len = time.time() - mission_t0 if mission_t0 else None
-                    was_rescued, state["rescued"] = state["rescued"], False
-                    cx, cy, score, tw, th = r.match
-                    # cx, cy are 1080p-picture positions: back to real screen pixels
-                    abs_x = _monitor["left"] + int(cx * _scale)
-                    abs_y = _monitor["top"] + int(cy * _scale)
-                    ev.put(("mission_ended",))
-                    set_status("retrying")
-                    raid_mode = settings["family"] == "Female Raid"
-                    retry_title = "Clicking retry" if raid_mode else "Retry found"
-                    set_step(5 if raid_mode else -1)
-                    log(f"Retry found ({r.quality} quality, score {score:.2f})")
-                    if was_rescued:
-                        log("Stuck mission is over - player eliminated")
-                        notify_rescue_async(True, counters()[0]["missions"],
-                                            time.time() - mission_t0 if mission_t0 else None)
-                    low = r.quality == "low"
-                    q = r.quality
-                    loot_found, result = {}, None
-                    loot_on = bool(_loot_templates.get(q))   # loot icons of THIS quality
-                    # fast mode: click first, read result + loot afterwards from the screenshot
-                    # taken when the button was found
-                    fast = bool(tv(settings["family"], "fast_mode")) and r.screen is not None
-                    # normal quality: result + loot are read before the click.
-                    # low quality: only the result now, the loot after the click (see below)
-                    if not fast and (_result_templates or (loot_on and not low)):
-                        show(retry_title, "Checking the result and loot..."
-                             if not low else "Checking the result...")
-                        loot_found, result = scan_end_screen(
-                            q, want_loot=not low, want_result=True)
-                        if _result_templates:
-                            record_result(result)
-                        if loot_on and not low:
-                            record_loot(loot_found)
-                    if not low and not fast:
-                        notify_mission_async(result, loot_found, mission_len)   # Discord stats embed (if on)
-                    show(retry_title, "Clicking...")
-                    log("Clicking retry")
-                    save_click_debug(cx, cy, tw, th)
-                    click_at(abs_x, abs_y, int(tw * _scale), int(th * _scale))
-                    clicked_at = time.time()
-                    counters()[0]["retries"] += 1
-                    push_stats()
-                    if fast:
-                        if _result_templates or (loot_on and not low):
-                            show("Retry clicked", "Fast mode: reading the result and loot")
+                    try:
+                        if need_start:
+                            # right after a retry click: do nothing until the next
+                            # mission starts (no retry scanning, no clicks, no keys)
+                            wait_for_mission_start(scan_retry=not after_retry)
+                            need_start = False
+                            after_retry = False
+                        run_mission()
+                    except RetryFound as r:
+                        mission_t0 = state["mission_t0"]
+                        state["mission_t0"] = None     # the mission is over (no rescue needed)
+                        mission_len = time.time() - mission_t0 if mission_t0 else None
+                        was_rescued, state["rescued"] = state["rescued"], False
+                        cx, cy, score, tw, th = r.match
+                        # cx, cy are 1080p-picture positions: back to real screen pixels
+                        abs_x = _monitor["left"] + int(cx * _scale)
+                        abs_y = _monitor["top"] + int(cy * _scale)
+                        ev.put(("mission_ended",))
+                        set_status("retrying")
+                        raid_mode = settings["family"] in BUILTIN_RAIDS
+                        retry_title = "Clicking retry" if raid_mode else "Retry found"
+                        set_step(len(step_names()) - 1 if raid_mode else -1)
+                        log(f"Retry found ({r.quality} quality, score {score:.2f})")
+                        if was_rescued:
+                            log("Stuck mission is over - player eliminated")
+                            notify_rescue_async(True, counters()[0]["missions"],
+                                                time.time() - mission_t0 if mission_t0 else None)
+                        low = r.quality == "low"
+                        q = r.quality
+                        loot_found, result = {}, None
+                        # a custom macro that called trackloot() / addwin() / addlose() has counted that
+                        # itself: it is not counted a second time here
+                        tracked = state.pop("macro_loot", None)
+                        macro_result = state.pop("macro_result", None)
+                        macro_result_tuple = (macro_result, None) if macro_result else None
+                        loot_on = bool(_loot_templates.get(q)) and tracked is None   # icons of THIS quality
+                        # fast mode: click first, read result + loot afterwards from the screenshot
+                        # taken when the button was found
+                        fast = bool(tv(settings["family"], "fast_mode")) and r.screen is not None
+                        # normal quality: result + loot are read before the click.
+                        # low quality: only the result now, the loot after the click (see below)
+                        if not fast and (_result_templates or (loot_on and not low)):
+                            show(retry_title, "Checking the result and loot..."
+                                 if not low else "Checking the result...")
                             loot_found, result = scan_end_screen(
-                                q, want_loot=loot_on and not low, want_result=True, frame=r.screen)
+                                q, want_loot=loot_on and not low, want_result=True)
                             if _result_templates:
-                                record_result(result)
+                                record_result(result, counted=bool(macro_result))
                             if loot_on and not low:
                                 record_loot(loot_found)
-                        if not low:
-                            notify_mission_async(result, loot_found, mission_len)
-                    if low:
-                        if loot_on:
-                            show("Checking loot", f"Low quality: looking for the loot for "
-                                                  f"{LOW_LOOT_SCAN_TIME:g}s after the click")
-                            log(f"Low quality: checking the loot for {LOW_LOOT_SCAN_TIME:g}s "
-                                "after the retry click")
-                            loot_found, _ = scan_end_screen(
-                                q, want_loot=True, want_result=False,
-                                scan_time=LOW_LOOT_SCAN_TIME)
-                            record_loot(loot_found)
-                        notify_mission_async(result, loot_found, mission_len)
-                    # the loot scan above counts as part of the hands-off time
-                    left = max(0.0, AFTER_CLICK_DELAY - (time.time() - clicked_at))
-                    log(f"Hands off for {left:.0f}s more, then waiting for the next mission")
-                    hands_off_wait(left)
-                    wait_for_icon_gone()
-                    after_retry = True
+                        if not low and not fast:
+                            notify_mission_async(result or macro_result_tuple, loot_found or tracked or {}, mission_len)   # Discord stats embed (if on)
+                        if state.pop("rc_mods_pending", False) and modifiers_enabled():
+                            # first retry window after a reconnect: set the modifiers, then retry as usual
+                            show(retry_title, "Adding modifiers...")
+                            log("Adding modifiers (first retry window after the reconnect)")
+                            run_modifier_sequence(say=lambda t: log(t))
+                        show(retry_title, "Clicking...")
+                        log("Clicking retry")
+                        save_click_debug(cx, cy, tw, th)
+                        click_at(abs_x, abs_y, int(tw * _scale), int(th * _scale))
+                        clicked_at = time.time()
+                        counters()[0]["retries"] += 1
+                        push_stats()
+                        if fast:
+                            if _result_templates or (loot_on and not low):
+                                show("Retry clicked", "Fast mode: reading the result and loot")
+                                loot_found, result = scan_end_screen(
+                                    q, want_loot=loot_on and not low, want_result=True, frame=r.screen)
+                                if _result_templates:
+                                    record_result(result, counted=bool(macro_result))
+                                if loot_on and not low:
+                                    record_loot(loot_found)
+                            if not low:
+                                notify_mission_async(result or macro_result_tuple, loot_found or tracked or {}, mission_len)
+                        if low:
+                            if loot_on:
+                                show("Checking loot", f"Low quality: looking for the loot for "
+                                                      f"{LOW_LOOT_SCAN_TIME:g}s after the click")
+                                log(f"Low quality: checking the loot for {LOW_LOOT_SCAN_TIME:g}s "
+                                    "after the retry click")
+                                loot_found, _ = scan_end_screen(
+                                    q, want_loot=True, want_result=False,
+                                    scan_time=LOW_LOOT_SCAN_TIME)
+                                record_loot(loot_found)
+                            notify_mission_async(result or macro_result_tuple, loot_found or tracked or {}, mission_len)
+                        # the loot scan above counts as part of the hands-off time
+                        left = max(0.0, AFTER_CLICK_DELAY - (time.time() - clicked_at))
+                        log(f"Hands off for {left:.0f}s more, then waiting for the next mission")
+                        hands_off_wait(left)
+                        wait_for_icon_gone()
+                        after_retry = True
+                        need_start = True
+                except Disconnected as dc:
+                    reconnect_rejoin(dc.reason, dc.screen)
                     need_start = True
+                    after_retry = False
         finally:
             # Clean up the mss instance (whether we're stopping or _reinit_mss() replaced it):
             # close whatever is current now.
@@ -3606,7 +6472,7 @@ def fmt_time(sec):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-GITHUB_URL = "https://github.com/SOUL-q"
+GITHUB_URL = "https://github.com/SOUL-q/ymir-macro"
 DISCORD_URL = "https://discord.gg/dFfFXEtRr9"     # Settings footer > Discord (invite link)
 PATREON_URL = "https://www.patreon.com/"          # Settings footer > Patreon  <-- put your Patreon page here
 # 64x64 alpha mask of the GitHub mark; it is tinted + resized at runtime (any theme colour, any DPI)
@@ -3620,9 +6486,15 @@ DISCORD_MASK_B64 = (     # 64x64 alpha mask of the Discord mark (same use as the
 )
 
 
+_icon_cache = {}      # (kind, ...) -> tk.PhotoImage, kept alive here
+
+
 def tinted_icon(color_hex, px, mask_b64=None):
     """The GitHub mark (or the mask given) in one colour, px x px, as a tk.PhotoImage (None if it
-    can't be made)."""
+    can't be made). Cached: a theme change rebuilds the windows, the icons stay the same."""
+    key = ("tint", color_hex, px, mask_b64)
+    if key in _icon_cache:
+        return _icon_cache[key]
     try:
         raw = base64.b64decode(mask_b64 or GITHUB_MASK_B64)
         mask = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE)
@@ -3631,7 +6503,46 @@ def tinted_icon(color_hex, px, mask_b64=None):
         img = np.zeros((px, px, 4), np.uint8)
         img[..., 0], img[..., 1], img[..., 2], img[..., 3] = b, g, r, mask
         ok, buf = cv2.imencode(".png", img)
-        return tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
+        photo = tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
+        if photo is not None:
+            _icon_cache[key] = photo
+        return photo
+    except Exception:
+        return None
+
+
+def trash_icon(color_hex, px):
+    """A dustbin, px x px, as a tk.PhotoImage (None if it can't be made). Drawn here so it stays
+    a real icon on Windows, where a trash emoji in a label is a missing-glyph box."""
+    key = ("trash", color_hex, px)
+    if key in _icon_cache:
+        return _icon_cache[key]
+    try:
+        s = 8
+        n = px * s
+        mask = np.zeros((n, n), np.uint8)
+        u = n / 16.0
+
+        def pt(x, y):
+            return (int(round(x * u)), int(round(y * u)))
+
+        cv2.rectangle(mask, pt(6.3, 1.5), pt(9.7, 3.1), 255, -1)          # handle
+        cv2.rectangle(mask, pt(2.0, 3.3), pt(14.0, 5.2), 255, -1)         # lid
+        body = np.array([pt(3.4, 6.2), pt(12.6, 6.2), pt(11.5, 14.6), pt(4.5, 14.6)], np.int32)
+        cv2.fillPoly(mask, [body], 255)
+        thick = max(1, int(0.85 * u))
+        cv2.line(mask, pt(6.3, 7.8), pt(6.8, 12.8), 0, thick)
+        cv2.line(mask, pt(8.0, 7.6), pt(8.0, 12.8), 0, thick)
+        cv2.line(mask, pt(9.7, 7.8), pt(9.2, 12.8), 0, thick)
+        mask = cv2.resize(mask, (px, px), interpolation=cv2.INTER_AREA)
+        r, g, b = (int(color_hex[i:i + 2], 16) for i in (1, 3, 5))
+        img = np.zeros((px, px, 4), np.uint8)
+        img[..., 0], img[..., 1], img[..., 2], img[..., 3] = b, g, r, mask
+        ok, buf = cv2.imencode(".png", img)
+        photo = tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
+        if photo is not None:
+            _icon_cache[key] = photo
+        return photo
     except Exception:
         return None
 
@@ -3639,6 +6550,9 @@ def tinted_icon(color_hex, px, mask_b64=None):
 def book_icon(color_hex, px):
     """An open book in one colour, px x px, as a tk.PhotoImage (None if it can't be made). Drawn
     here because the book emoji doesn't render in tkinter labels."""
+    key = ("book", color_hex, px)
+    if key in _icon_cache:
+        return _icon_cache[key]
     try:
         s = 8                                   # draw big, shrink = smooth edges
         n = px * s
@@ -3659,7 +6573,10 @@ def book_icon(color_hex, px):
         img = np.zeros((px, px, 4), np.uint8)
         img[..., 0], img[..., 1], img[..., 2], img[..., 3] = b, g, r, mask
         ok, buf = cv2.imencode(".png", img)
-        return tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
+        photo = tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
+        if photo is not None:
+            _icon_cache[key] = photo
+        return photo
     except Exception:
         return None
 
@@ -3669,12 +6586,20 @@ _icon_warned = set()
 
 def emoji_icon(filename, px):
     """A Discord emoji PNG from the image folder, px x px, as a tk.PhotoImage (None if missing).
-    The mini bar and the main window's loot counters both use this, so they show the same pictures."""
+    The mini bar and the main window's loot counters both use this, so they show the same pictures.
+    Cached per file (and its change time), so a theme change does not read / convert them again."""
     try:
-        img = cv2.imdecode(np.fromfile(asset_path(filename), np.uint8), cv2.IMREAD_UNCHANGED)
+        path = asset_path(filename)
+        key = ("emoji", path, px, os.path.getmtime(path))
+        if key in _icon_cache:
+            return _icon_cache[key]
+        img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_UNCHANGED)
         img = cv2.resize(img, (px, px), interpolation=cv2.INTER_AREA)
         ok, buf = cv2.imencode(".png", img)
-        return tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
+        photo = tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
+        if photo is not None:
+            _icon_cache[key] = photo
+        return photo
     except Exception:
         if filename not in _icon_warned:        # tell once, so a missing picture is easy to find
             _icon_warned.add(filename)
@@ -3834,11 +6759,20 @@ class ToggleSwitch(tk.Canvas):
                          highlightthickness=0, bd=0, cursor="hand2")
         self.var = variable
         self.command = command
+        self.locked = False
         self.var.trace_add("write", lambda *_: self.draw())
         self.bind("<Button-1>", self.flip)
         self.draw()
 
+    def lock(self):
+        """Greyed out: shown off, does not react to clicks."""
+        self.locked = True
+        self.configure(cursor="arrow")
+        self.draw()
+
     def flip(self, _e=None):
+        if self.locked:
+            return
         self.var.set(not self.var.get())
         if self.command:
             self.command()
@@ -3846,6 +6780,12 @@ class ToggleSwitch(tk.Canvas):
     def draw(self):
         try:
             self.delete("all")
+            if self.locked:
+                rounded_rect(self, 1, 1, 37, 21, App.R_SWITCH, fill=App.DIS_FILL,
+                             outline=App.DIS_EDGE)
+                rounded_rect(self, 10 - 7, 11 - 7, 10 + 7, 11 + 7, max(0, App.R_SWITCH - 3),
+                             fill=App.DIS_ICON, outline="")
+                return
             on = bool(self.var.get())
             rounded_rect(self, 1, 1, 37, 21, App.R_SWITCH, fill=self.ON if on else self.OFF,
                          outline="")
@@ -3856,12 +6796,18 @@ class ToggleSwitch(tk.Canvas):
             pass    # the window was closed
 
 
-def switch_row(parent, text, var, command, bg, fg, sub_font=None, pady=4):
-    """Label on the left, switch on the right. Clicking the label flips it too."""
+def switch_row(parent, text, var, command, bg, fg, sub_font=None, pady=4, locked=False):
+    """Label on the left, switch on the right. Clicking the label flips it too.
+    locked=True: greyed out and off (cannot be switched)."""
     row = tk.Frame(parent, bg=bg)
     row.pack(fill="x", pady=pady)
     sw = ToggleSwitch(row, var, command, parent_bg=bg)
     sw.pack(side="right")
+    if locked:
+        sw.lock()
+        tk.Label(row, text=text, font=sub_font or (App.FONT, 10), fg=App.DIS_TEXT, bg=bg,
+                 anchor="w").pack(side="left", fill="x", expand=True)
+        return row
     lbl = tk.Label(row, text=text, font=sub_font or (App.FONT, 10), fg=fg, bg=bg, anchor="w",
                    cursor="hand2")
     lbl.pack(side="left", fill="x", expand=True)
@@ -3904,22 +6850,621 @@ class Stepper(tk.Canvas):
             rounded_rect(self, x1, 0, x1 + seg, 6, App.R_SEG, fill=col, outline="")
 
 
-def style_title_bar(root, bg_hex):
-    """Dark title bar on Windows 10/11 (silently skipped if unsupported / on macOS)."""
+def prepare_window(win):
+    """First line of a window's __init__: invisible AND hidden while it is being built, so nothing
+    of it can show (the default white window background, a half-built layout, the light title
+    bar) before it is finished."""
+    try:
+        win.attributes("-alpha", 0.0)
+    except tk.TclError:
+        pass
+    win.withdraw()
+
+
+def _ease_out(t):
+    return 1 - (1 - t) ** 3
+
+
+def animations_on():
+    """Settings > UI > GUI animations (off by default)."""
+    return bool(settings.get("animations"))
+
+
+def mix_color(c1, c2, t):
+    """Colour t (0..1) of the way from c1 to c2 (both '#rrggbb')."""
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def _win_pos(win):
+    """(x, y) of the window's top-left corner as wm geometry reports it, or None."""
+    m = re.search(r"([+-]-?\d+)([+-]-?\d+)$", win.geometry())
+    if not m:
+        return None
+    return int(m.group(1).replace("+-", "-")), int(m.group(2).replace("+-", "-"))
+
+
+def reveal_window(win, steps=9, delay=14, rise=14):
+    """Show a window that is completely built. It is mapped while still fully transparent, Tk lays
+    it out and paints it (all the <Configure> re-wrapping happens now, unseen), and only then it
+    fades in - so it appears finished instead of flashing white / jumping into place.
+    Sub windows also glide up `rise` pixels while they fade in (the main window only fades)."""
+    try:
+        win.attributes("-alpha", 0.0)
+        win.deiconify()
+        win.update()
+    except tk.TclError:
+        return
+    if win.__dict__.get("_tb_bound"):
+        retitle_window(win)              # the frame exists now: dark title bar before it fades in
+    anim = animations_on()
+    if not anim:                         # animations off: the plain quick fade, no gliding
+        steps, delay, rise = 6, 12, 0
+    pos = _win_pos(win) if isinstance(win, tk.Toplevel) and rise else None
+
+    def step(i=1):
+        try:
+            if not win.winfo_exists():
+                return
+            k = _ease_out(min(1.0, i / steps)) if anim else min(1.0, i / steps)
+            win.attributes("-alpha", k)
+            if pos:
+                win.geometry(f"+{pos[0]}+{pos[1] + round(rise * (1 - k))}")
+        except tk.TclError:
+            return
+        if i < steps:
+            win.after(delay, step, i + 1)
+    step()
+
+
+def fade_close(win, steps=5, delay=12):
+    """Fade a window out, then destroy it (use instead of win.destroy() for a close button)."""
+    if getattr(win, "_closing", False):
+        return
+    win._closing = True
+    if not animations_on():              # animations off: close right away
+        try:
+            win.destroy()
+        except tk.TclError:
+            pass
+        return
+
+    def step(i=1):
+        try:
+            if not win.winfo_exists():
+                return
+            win.attributes("-alpha", max(0.0, 1 - i / steps))
+        except tk.TclError:
+            return
+        if i < steps:
+            win.after(delay, step, i + 1)
+        else:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+    step()
+
+
+# ---- "Less windows": sub windows replace the one that opened them ---------------------------
+_nav = {"stack": [], "app": None}      # [(window, label)]: settings > reconnect > images ...
+
+
+def less_windows_on():
+    """Settings > UI > Less windows (on by default)."""
+    return bool(settings.get("less_windows", True))
+
+
+def _nav_alive(win):
+    try:
+        return bool(win.winfo_exists())
+    except tk.TclError:
+        return False
+
+
+def _nav_request_close(win):
+    """Close a window the way its own X button does (so unsaved-changes prompts etc. still run)."""
+    try:
+        win._nav_xy = _win_pos(win) or getattr(win, "_nav_xy", None)
+        cmd = win.protocol("WM_DELETE_WINDOW")
+        if cmd:
+            win.tk.call(cmd)
+        else:
+            fade_close(win)
+    except tk.TclError:
+        pass
+
+
+def nav_back(win):
+    _nav_request_close(win)
+
+
+def nav_jump(win, idx):
+    """Breadcrumb click: go back up to level idx, closing everything above it."""
+    st = _nav["stack"]
+    above = [w for w, _l in st[idx + 1:]]
+    for w in above[:-1]:
+        w._nav_quiet = True                 # these are closed too: do not flash them on the way
+    for w in reversed(above):
+        _nav_request_close(w)
+    app = _nav.get("app")
+    if app is not None:
+        def clear():
+            for w in above:
+                if _nav_alive(w):
+                    w._nav_quiet = False
+        app.root.after(700, clear)
+
+
+def _nav_pop(win):
+    """A sub window is gone: show the one underneath again, where this one was."""
+    st = _nav["stack"]
+    idx = next((i for i, e in enumerate(st) if e[0] is win), -1)
+    if idx < 0:
+        return
+    was_top = idx == len(st) - 1
+    st.pop(idx)
+    if not was_top or not st:
+        return
+    parent = st[-1][0]
+    if getattr(parent, "_nav_quiet", False) or not _nav_alive(parent):
+        return
+    xy = getattr(win, "_nav_xy", None)
+    try:
+        if xy:
+            parent.geometry(f"+{xy[0]}+{xy[1]}")
+        parent.deiconify()
+        retitle_window(parent)
+        parent.attributes("-topmost", True)
+        parent.lift()
+        parent.focus_force()
+    except tk.TclError:
+        pass
+    app = _nav.get("app")
+    if app is not None:
+        app.keep_settings_on_top()
+
+
+class NavBackButton(tk.Canvas):
+    """The big rounded "< Back" button: accent coloured, the arrow slides left on hover."""
+    H = 34
+
+    def __init__(self, parent, command):
+        self.font = tkfont.Font(family=App.FONT, size=10, weight="bold")
+        self.tw = self.font.measure("Back")
+        self.w = 18 + 14 + 8 + self.tw + 18
+        super().__init__(parent, width=self.w, height=self.H, bg=App.BG, highlightthickness=0,
+                         bd=0, cursor="hand2")
+        self.command = command
+        self.state = "normal"
+        self.draw()
+        self.bind("<Enter>", lambda _e: self.set_state("hover"))
+        self.bind("<Leave>", lambda _e: self.set_state("normal"))
+        self.bind("<ButtonPress-1>", lambda _e: self.set_state("down"))
+        self.bind("<ButtonRelease-1>", self.on_release)
+
+    def set_state(self, state):
+        if state != self.state:
+            self.state = state
+            self.draw()
+
+    def on_release(self, e):
+        inside = 0 <= e.x <= self.w and 0 <= e.y <= self.H
+        self.set_state("hover" if inside else "normal")
+        if inside:
+            self.command()
+
+    def draw(self):
+        self.delete("all")
+        look = {"normal": (App.ACCENT_BG, App.ACCENT_LINE, App.ACCENT_TEXT),
+                "hover": (App.ACCENT_BG_HOVER, App.ACCENT, App.TEXT),
+                "down": (App.ACCENT, App.ACCENT, "#ffffff")}[self.state]
+        fill, line, fg = look
+        rounded_rect(self, 1, 1, self.w - 1, self.H - 1,
+                     min(App.R_TILE, self.H // 2) if App.R_TILE else 8,
+                     fill=fill, outline=line, width=1)
+        cy = self.H / 2
+        ax = 17 - (3 if self.state != "normal" else 0)          # the arrow glides left on hover
+        self.create_line(ax + 7, cy - 6, ax, cy, ax + 7, cy + 6, fill=fg, width=2.4,
+                         capstyle="round", joinstyle="round")
+        self.create_line(ax + 1, cy, ax + 14, cy, fill=fg, width=2.4, capstyle="round")
+        self.create_text(18 + 14 + 8, cy, text="Back", anchor="w", fill=fg, font=self.font)
+
+
+class NavCrumbs(tk.Canvas):
+    """The path next to the Back button: settings > reconnect > images. Earlier steps are
+    clickable (they jump back there), the current one is bold. Long paths shorten with an ellipsis."""
+    H = 34
+
+    def __init__(self, parent, labels, on_jump):
+        super().__init__(parent, height=self.H, bg=App.BG, highlightthickness=0, bd=0)
+        self.labels, self.on_jump = labels, on_jump
+        self.norm = tkfont.Font(family=App.FONT, size=10)
+        self.bold = tkfont.Font(family=App.FONT, size=10, weight="bold")
+        self.under = tkfont.Font(family=App.FONT, size=10, underline=True)
+        self.bind("<Configure>", lambda e: self.draw(e.width))
+
+    def draw(self, width):
+        self.delete("all")
+        rounded_rect(self, 1, 1, width - 1, self.H - 1, min(App.R_TILE, 12) if App.R_TILE else 8,
+                     fill=App.CARD, outline=App.BORDER, width=1)
+        n = len(self.labels)
+        shown = list(range(n))
+        pad, sep = 14, 22
+
+        def total(idx):
+            t = 2 * pad
+            for k, i in enumerate(idx):
+                t += (self.bold if i == n - 1 else self.norm).measure(
+                    "\u2026" if i < 0 else self.labels[i]) + (sep if k else 0)
+            return t
+        while total(shown) > width and len([i for i in shown if i >= 0]) > 2:
+            first_real = next(k for k, i in enumerate(shown) if i > 0)
+            shown[first_real] = -1                      # becomes the "..." step
+            while len(shown) > first_real + 1 and shown[first_real + 1] == -1:
+                shown.pop(first_real + 1)
+            if total(shown) <= width:
+                break
+            real = [k for k, i in enumerate(shown) if i > 0 and i < n - 1]
+            if not real:
+                break
+        x, cy = pad, self.H / 2
+        for k, i in enumerate(shown):
+            if k:
+                self.create_text(x + sep / 2, cy, text="\u203a", fill=App.SUB, font=self.bold)
+                x += sep
+            last = i == n - 1
+            text = "\u2026" if i < 0 else self.labels[i]
+            fnt = self.bold if last else self.norm
+            if last:
+                self.create_oval(x - 1, cy - 3, x + 5, cy + 3, fill=App.ACCENT, outline="")
+                x += 11
+            tid = self.create_text(x, cy, text=text, anchor="w", fill=App.TEXT if last else App.SUB,
+                                   font=fnt)
+            x += fnt.measure(text)
+            if not last and i >= 0:
+                self.tag_bind(tid, "<Enter>", lambda _e, t=tid: (
+                    self.itemconfigure(t, fill=App.TEXT, font=self.under),
+                    self.configure(cursor="hand2")))
+                self.tag_bind(tid, "<Leave>", lambda _e, t=tid: (
+                    self.itemconfigure(t, fill=App.SUB, font=self.norm),
+                    self.configure(cursor="")))
+                self.tag_bind(tid, "<Button-1>", lambda _e, j=i: self.on_jump(j))
+
+
+def nav_attach(child, label, app):
+    """Call at the end of a sub window's __init__, right before reveal_window(). With Less windows
+    on: the window that opened it is hidden, this one takes its place and gets a
+    "< Back   settings / reconnect / images" bar. Off: nothing happens (the old way)."""
+    if not less_windows_on():
+        return
+    st = _nav["stack"]
+    st[:] = [e for e in st if _nav_alive(e[0])]
+    sw = app.settings_win
+    if not st:
+        if sw is None or not _nav_alive(sw) or child is sw:
+            return                          # not opened from Settings (e.g. changelog from the main window)
+        st.append((sw, "settings"))
+    _nav["app"] = app
+    parent = st[-1][0]
+    pos = _win_pos(parent)
+    st.append((child, label))
+    child._nav_xy = pos
+    try:
+        child.transient(app.root)           # a hidden owner would hide a transient window with it
+        if pos:
+            x = pos[0]
+            y = max(0, min(pos[1], child.winfo_screenheight() - 160))
+            child.geometry(f"+{x}+{y}")
+    except tk.TclError:
+        pass
+
+    head = tk.Frame(child, bg=App.BG)
+    slaves = child.pack_slaves()
+    if slaves:
+        head.pack(side="top", fill="x", before=slaves[0])
+    else:
+        head.pack(side="top", fill="x")
+    row = tk.Frame(head, bg=App.BG)
+    row.pack(fill="x", padx=18, pady=(12, 10))
+    NavBackButton(row, lambda: nav_back(child)).pack(side="left")
+    crumbs = NavCrumbs(row, [lab for _w, lab in st],
+                       lambda k: nav_jump(child, k))
+    crumbs.pack(side="left", fill="x", expand=True, padx=(10, 0))
+    tk.Frame(head, bg=App.BORDER, height=1).pack(fill="x", padx=18)   # thin divider under the bar
+    child.bind("<Alt-Left>", lambda _e: nav_back(child), add="+")
+
+    def moved(e):
+        if e.widget is child:
+            child._nav_xy = _win_pos(child) or child._nav_xy
+    child.bind("<Configure>", moved, add="+")
+    child.bind("<Destroy>", lambda e: _nav_pop(child) if e.widget is child else None, add="+")
+    try:
+        parent.withdraw()
+    except tk.TclError:
+        pass
+
+
+# ---- collapsing a window to its title bar ------------------------------------------------
+COLLAPSED_H = 56          # height of the strip that stays visible when a window is collapsed
+
+
+def _animate_height(win, h0, h1, done=None, steps=10, delay=14):
+    """Smoothly change the window height (width and place stay) from h0 to h1."""
+    try:
+        w = win.winfo_width()
+        if not animations_on():          # animations off: jump straight to the end size
+            win.geometry(f"{w}x{max(1, h1)}")
+            win.update_idletasks()
+            if done:
+                done()
+            return
+    except tk.TclError:
+        return
+
+    def step(i=1):
+        try:
+            if not win.winfo_exists():
+                return
+            k = _ease_out(min(1.0, i / steps))
+            win.geometry(f"{w}x{max(1, round(h0 + (h1 - h0) * k))}")
+        except tk.TclError:
+            return
+        if i < steps:
+            win.after(delay, step, i + 1)
+        elif done:
+            done()
+    step()
+
+
+def toggle_collapse(win):
+    """Minimize <-> restore: the window rolls up to a slim bar under its title bar (with the
+    title in big text) and rolls back down to the size it had. The bar covers the whole window
+    for the entire animation, so the real content is never seen re-laying itself out (that was
+    the flicker). Never raises: if anything goes wrong the window is simply left as it is."""
+    try:
+        if not win.winfo_exists():
+            return
+        st = win.__dict__.setdefault("_col", {"on": False, "busy": False})
+        if st["busy"]:
+            return
+        st["busy"] = True
+        if not st["on"]:
+            st.update(h=win.winfo_height(), min=win.minsize(), max=win.maxsize(),
+                      title=win.title())
+            win.minsize(st["min"][0], 1)             # lift the minimum height while collapsed
+            _build_collapsed_strip(win, st)          # covers the content before it shrinks
+            win.update_idletasks()
+
+            def collapsed():
+                try:
+                    win.title("ymir")                # the big text says which window it is
+                    win.maxsize(st["max"][0], COLLAPSED_H)    # can't be dragged taller
+                    st["on"] = True
+                except Exception as e:  # noqa: BLE001
+                    log(f"Error: collapse - {type(e).__name__}: {e}")
+                finally:
+                    st["busy"] = False
+            _animate_height(win, st["h"], COLLAPSED_H, collapsed, steps=12, delay=12)
+        else:
+            win.title(st["title"])
+            win.maxsize(*st["max"])                  # so the window is allowed to grow again
+
+            def expanded():
+                try:
+                    win.minsize(*st["min"])
+                    win.update_idletasks()           # the content is laid out under the cover
+                    st["strip"].destroy()            # one clean swap at the very end
+                except Exception:  # noqa: BLE001
+                    pass
+                st["on"] = False
+                st["busy"] = False
+            _animate_height(win, win.winfo_height(), st["h"], expanded, steps=12, delay=12)
+    except Exception as e:  # noqa: BLE001
+        try:
+            win.__dict__["_col"]["busy"] = False
+        except Exception:  # noqa: BLE001
+            pass
+        log(f"Error: collapse - {type(e).__name__}: {e}")
+
+
+def expand_if_collapsed(win):
+    """Roll a collapsed window back down (does nothing when it is not collapsed)."""
+    try:
+        st = win.__dict__.get("_col")
+        if st and st.get("on") and win.winfo_exists():
+            toggle_collapse(win)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _round_rect(cv, x1, y1, x2, y2, r, **kw):
+    """A rounded rectangle on a canvas (smoothed polygon)."""
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2,
+           x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return cv.create_polygon(pts, smooth=True, **kw)
+
+
+def _build_collapsed_strip(win, st):
+    """The cover / bar of a collapsed window. Everything is drawn on ONE canvas (no stacked
+    widgets, so nothing flickers while the window rolls): accent stripe on the left, a small
+    window icon in a rounded chip, the window name in big bold text with a 'Minimized' hint
+    under it, and an 'Expand' pill on the right. It lights up under the mouse; a click
+    anywhere on it expands the window. Below the bar (while the window is still tall) it is
+    just the window's own background."""
+    name = st["title"].split(" - ", 1)[-1]
+    name = name[:1].upper() + name[1:]
+    H = COLLAPSED_H
+    accent = getattr(App, "ACCENT", "#3b82f6")
+    card = getattr(App, "CARD", "#11151e")
+    text = getattr(App, "TEXT", "#e6e9f2")
+    sub = getattr(App, "SUB", "#7a8398")
+    win_bg = getattr(App, "BG", "#0b0e14")
+    bg_idle = mix_color(card, accent, 0.10)
+    bg_hover = mix_color(card, accent, 0.20)
+    chip_idle = mix_color(card, accent, 0.30)
+    chip_hover = mix_color(card, accent, 0.45)
+    pill_idle = accent
+    pill_hover = mix_color(accent, "#ffffff", 0.22)
+    pill_font = (App.FONT, 9, "bold")
+    pill_text = "Expand  \u25be"
+    pill_w = tkfont.Font(font=pill_font).measure(pill_text) + 30
+    hov = {"on": False}
+
+    strip = tk.Frame(win, bg=win_bg)
+    strip.place(x=0, y=0, relwidth=1, relheight=1)
+    cv = tk.Canvas(strip, height=H, bg=bg_idle, highlightthickness=0, bd=0, cursor="hand2")
+    cv.place(x=0, y=0, relwidth=1, height=H)
+
+    def draw(_e=None):
+        try:
+            w = max(cv.winfo_width(), 120)
+            on = hov["on"]
+            cv.delete("all")
+            cv.configure(bg=bg_hover if on else bg_idle)
+            cv.create_rectangle(0, 0, 5, H, fill=accent, outline="")             # left stripe
+            cv.create_rectangle(0, H - 2, w, H, fill=accent, outline="")         # bottom edge
+            _round_rect(cv, 20, 11, 52, 43, 8, fill=chip_hover if on else chip_idle,
+                        outline=accent)                                          # icon chip
+            cv.create_rectangle(27, 19, 45, 35, outline=accent, width=2)         # tiny window
+            cv.create_line(27, 24, 45, 24, fill=accent, width=2)                 # ... title bar
+            cv.create_text(66, 21, text=name, anchor="w", fill=text,
+                           font=(App.FONT, 14, "bold"))
+            cv.create_text(67, 40, text="Minimized  \u00b7  click to expand", anchor="w",
+                           fill=sub, font=(App.FONT, 8))
+            x2 = w - 16
+            _round_rect(cv, x2 - pill_w, 12, x2, 42, 14,
+                        fill=pill_hover if on else pill_idle, outline="")        # Expand pill
+            cv.create_text(x2 - pill_w / 2, 27, text=pill_text, fill="#ffffff", font=pill_font)
+        except tk.TclError:
+            pass
+
+    def hover(on):
+        hov["on"] = on
+        draw()
+
+    cv.bind("<Configure>", draw)
+    cv.bind("<Enter>", lambda _e: hover(True))
+    cv.bind("<Leave>", lambda _e: hover(False))
+    cv.bind("<Button-1>", lambda _e: toggle_collapse(win))
+    strip.bind("<Button-1>", lambda _e: toggle_collapse(win))
+    draw()
+    st["strip"] = strip
+
+
+def _unminimize(win):
+    """The minimize button was pressed: bring the window straight back and collapse it."""
+    try:
+        if win.winfo_exists() and win.state() == "iconic":
+            win.deiconify()
+            toggle_collapse(win)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+if IS_WIN:
+    from ctypes import wintypes
+    _U32 = ctypes.WinDLL("user32")
+    _U32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _U32.GetWindowLongW.restype = ctypes.c_long
+    _U32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    _U32.SetWindowLongW.restype = ctypes.c_long
+    _U32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_int, wintypes.UINT]
+
+
+def _enable_collapse(win):
+    """Give a sub window a minimize button (Windows) - pressing it collapses / restores the
+    window instead of sending it to the taskbar. No window-procedure hooks are used: the button
+    is switched on with a style flag and the resulting minimize is turned into a collapse.
+    macOS: Cmd+M does the same."""
+    try:
+        if IS_MAC:
+            win.bind("<Command-m>", lambda _e: (toggle_collapse(win), "break")[1])
+            return
+        if not IS_WIN:
+            return
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        if hwnd:
+            style = _U32.GetWindowLongW(hwnd, -16)
+            if not style & 0x20000:                   # WS_MINIMIZEBOX
+                _U32.SetWindowLongW(hwnd, -16, style | 0x20000)
+                _U32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x37)   # redraw the frame
+        if not win.__dict__.get("_min_bound"):
+            win.__dict__["_min_bound"] = True
+
+            def on_unmap(e):
+                try:
+                    if e.widget is win and win.state() == "iconic":
+                        win.after(0, _unminimize, win)
+                except Exception:  # noqa: BLE001
+                    pass
+            win.bind("<Unmap>", on_unmap, add="+")
+    except Exception:  # noqa: BLE001  (no minimize button - everything else still works)
+        pass
+
+
+def _dwm_title_colors(win, bg_hex):
+    """Paint the title bar of one window dark (Windows 10/11 DWM attributes). Raises on failure."""
+    hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+    if not hwnd:
+        return
+    dwm = ctypes.windll.dwmapi
+    on = ctypes.c_int(1)
+    for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new / old id)
+        dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(on), ctypes.sizeof(on))
+    r, g, b = (int(bg_hex[i:i + 2], 16) for i in (1, 3, 5))
+    color = ctypes.c_int(b << 16 | g << 8 | r)  # COLORREF 0x00BBGGRR
+    dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(color), ctypes.sizeof(color))   # caption
+    dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(color), ctypes.sizeof(color))   # border (Win 11)
+    txt = App.TEXT
+    tr, tg, tb = (int(txt[i:i + 2], 16) for i in (1, 3, 5))
+    tcolor = ctypes.c_int(tb << 16 | tg << 8 | tr)
+    dwm.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(tcolor), ctypes.sizeof(tcolor))  # caption text
+
+
+def retitle_window(win):
+    """Paint the title bar again (colours of the live theme). Windows forgets it when a window is
+    hidden and shown again, or when Tk re-creates the frame (transient / nav bar) - that was the
+    white strip on top of a sub window."""
     if not IS_WIN:
         return
     try:
+        _dwm_title_colors(win, App.BG)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _on_title_map(event, win):
+    if event.widget is win:
+        retitle_window(win)                         # right away, before the first paint ...
+        try:
+            win.after_idle(retitle_window, win)     # ... and once more when Tk has settled
+        except tk.TclError:
+            pass
+
+
+def style_title_bar(root, bg_hex):
+    """Dark title bar on Windows 10/11 (silently skipped if unsupported / on macOS). The window
+    repaints its title bar every time it is shown again."""
+    if not IS_WIN:
+        if isinstance(root, tk.Toplevel):
+            _enable_collapse(root)
+        return
+    try:
         root.update()
-        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
-        dwm = ctypes.windll.dwmapi
-        on = ctypes.c_int(1)
-        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new / old id)
-            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(on), ctypes.sizeof(on))
-        r, g, b = (int(bg_hex[i:i + 2], 16) for i in (1, 3, 5))
-        color = ctypes.c_int(b << 16 | g << 8 | r)  # COLORREF 0x00BBGGRR
-        dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(color), ctypes.sizeof(color))
+        _dwm_title_colors(root, bg_hex)
     except Exception:
         pass
+    try:
+        if not root.__dict__.get("_tb_bound"):
+            root.__dict__["_tb_bound"] = True
+            root.bind("<Map>", lambda e, w=root: _on_title_map(e, w), add="+")
+    except Exception:  # noqa: BLE001
+        pass
+    if isinstance(root, tk.Toplevel):
+        _enable_collapse(root)      # minimize button = collapse to the title bar
 
 
 # ------------------------------- updater --------------------------------
@@ -4063,7 +7608,7 @@ UI_WORDS = {
 
 def ui_word(key):
     """The caption of a main window counter for the config that is picked now."""
-    return UI_WORDS[key][settings["family"] == "Female Raid"]
+    return UI_WORDS[key][raid_counting()]
 
 
 class App:
@@ -4101,7 +7646,7 @@ class App:
         self.geo_job = None
         self.mini = None    # small stats bar shown instead of the window while the macro runs
 
-        root.withdraw()     # stay hidden while building, so the window never flickers on open
+        prepare_window(root)    # hidden + transparent while building, so the window never flickers on open
         apply_theme(settings["theme"])
         root.title("ymir")
         try:
@@ -4131,7 +7676,7 @@ class App:
         root.geometry(f"{w}x{h}+{x}+{y}")
         root.minsize(400, min_h)
         style_title_bar(root, self.BG)
-        root.deiconify()
+        reveal_window(root)
         root.bind("<Configure>", self.on_configure)       # remember moves / resizes
         root.bind("<FocusIn>", self.keep_settings_on_top, add="+")   # settings stays above this window
         root.bind("<ButtonPress>", self.keep_settings_on_top, add="+")
@@ -4160,14 +7705,23 @@ class App:
 
     def set_theme(self, name):
         apply_theme(name)
-        save_stats()           # the theme lives in the settings part of the json
         self.rebuild_ui()
+        save_stats()           # the theme lives in the settings part of the json
+
+    def finish_theme(self):
+        """The theme was already applied (the settings window followed first): rebuild this window."""
+        self.rebuild_ui()
+        save_stats()
 
     def rebuild_ui(self):
         """Rebuild every widget in the new theme and put back what was on screen."""
         r = self.root
         self.disarm_reset()
         geo = r.geometry()      # size + position now: the theme change must not move / resize the window
+        try:
+            r.attributes("-alpha", 0.0)     # rebuilt unseen, then shown at once (no half-drawn flicker)
+        except tk.TclError:
+            pass
         keep = {
             "title": self.now_title.cget("text"),
             "detail": self.now_detail.cget("text"),
@@ -4196,19 +7750,29 @@ class App:
         t = self.log_text
         t.configure(state="normal")
         active = set()
+        runs = []                   # neighbouring pieces with the same tags go in as one insert
         for kind, value, _index in keep["log"]:
             if kind == "tagon":
                 active.add(value)
             elif kind == "tagoff":
                 active.discard(value)
             elif kind == "text":
-                t.insert("end", value, tuple(tag for tag in active if tag in
-                                             ("ts", "err", "good", "info")))
+                tags = tuple(sorted(tag for tag in active if tag in ("ts", "err", "good", "info", "warn")))
+                if runs and runs[-1][1] == tags:
+                    runs[-1][0] += value
+                else:
+                    runs.append([value, tags])
+        for value, tags in runs:
+            t.insert("end", value, tags)
         t.see("end")
         t.configure(state="disabled")
         r.update_idletasks()
         r.geometry(geo)         # same size and place as before (the log takes up any difference)
-        style_title_bar(r, self.BG)
+        style_title_bar(r, self.BG)     # (this also lets Tk paint everything once, still unseen)
+        try:
+            r.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
         self.keep_settings_on_top()      # (debounced: one single lift, no flicker)
 
     # ----- layout helpers -----
@@ -4229,7 +7793,11 @@ class App:
         self.logo_img = None  # keep a reference, or tkinter drops the image
         try:
             logo_path = asset_path(LOGO_FILE)
-            self.logo_img = tk.PhotoImage(file=logo_path)
+            stamp = (logo_path, os.path.getmtime(logo_path))
+            if _icon_cache.get("logo_stamp") != stamp or "logo" not in _icon_cache:
+                _icon_cache["logo"] = tk.PhotoImage(file=logo_path)     # decoded once, not on every rebuild
+                _icon_cache["logo_stamp"] = stamp
+            self.logo_img = _icon_cache["logo"]
         except (tk.TclError, OSError):
             pass
         if self.logo_img:
@@ -4315,7 +7883,7 @@ class App:
         px = max(18, round(20 * max(1.0, self.root.winfo_fpixels("1i") / 96)))
         self.loot_imgs = {name: emoji_icon(f"emoji_{name}.png", px)
                           for name in ("scroll", "vessel", "fragments", "serums")}
-        raid = settings["family"] == "Female Raid"
+        raid = raid_counting()
         top_icons = {"scrolls": "vessel" if raid else "scroll", "fragments": "fragments",
                      "serums": "serums"}
 
@@ -4357,14 +7925,26 @@ class App:
         ridge(top, 3)
         counter(top, 4, "serums", "Serums")
 
-        # "Details" section: the fragment types, a ridge, then the serum types; opened / closed
-        # with the line above it
-        self.frag_toggle = tk.Label(c, text="", font=(App.FONT, 8), fg=self.SUB, bg=self.CARD,
+        # Footer of the loot card: "Details" on the left, the reset bin on the right.
+        # The fragment / serum breakdown opens under this line.
+        foot = tk.Frame(c, bg=self.CARD)
+        foot.pack(fill="x", pady=(6, 0))
+        self.frag_toggle = tk.Label(foot, text="", font=(App.FONT, 8), fg=self.SUB, bg=self.CARD,
                                     cursor="hand2")
-        self.frag_toggle.pack(pady=(6, 0))
+        self.frag_toggle.pack(side="left")
         self.frag_toggle.bind("<Button-1>", self.toggle_fragments)
         self.frag_toggle.bind("<Enter>", lambda _e: self.frag_toggle.configure(fg=self.TEXT))
         self.frag_toggle.bind("<Leave>", lambda _e: self.frag_toggle.configure(fg=self.SUB))
+        px = max(16, round(16 * max(1.0, self.root.winfo_fpixels("1i") / 96)))
+        self.reset_img = trash_icon("#ef4444", px)
+        self.reset_img_hot = trash_icon("#f87171", px) or self.reset_img
+        self.reset_btn = tk.Label(foot, image=self.reset_img, bg=self.CARD, bd=0, cursor="hand2",
+                                  text="" if self.reset_img is not None else "\u25a0",
+                                  fg="#ef4444", font=(App.FONT, 12))
+        self.reset_btn.pack(side="right")
+        self.reset_btn.bind("<Button-1>", self.on_reset_click)
+        self.reset_btn.bind("<Enter>", lambda _e: self._paint_reset(True))
+        self.reset_btn.bind("<Leave>", lambda _e: self._paint_reset(False))
         self.frag_frame = tk.Frame(c, bg=self.CARD)
         frag_row = tk.Frame(self.frag_frame, bg=self.CARD)
         frag_row.pack(fill="x")
@@ -4396,7 +7976,7 @@ class App:
                 self.stat_captions[key].configure(text=ui_word(key).upper())
             self.loot_captions["scrolls"].configure(text=ui_word("scrolls").upper())
             ic = self.loot_icon_labels.get("scrolls")
-            img = self.loot_imgs.get("vessel" if settings["family"] == "Female Raid" else "scroll")
+            img = self.loot_imgs.get("vessel" if raid_counting() else "scroll")
             if ic is not None and img is not None:
                 ic.configure(image=img)
             self.stepper.set_count(len(step_names()))
@@ -4411,7 +7991,7 @@ class App:
     def show_loot(self, counts):
         """Put the loot counts on the labels (vessels for Female Raid, scrolls otherwise)."""
         App.last_loot = dict(counts)
-        raid = settings["family"] == "Female Raid"
+        raid = raid_counting()
         self.loot_labels["scrolls"].configure(text=str(counts.get("vessel" if raid else "scroll", 0)))
         self.loot_labels["fragments"].configure(
             text=str(sum(counts.get(k, 0) for k in FRAGMENT_KINDS)))
@@ -4420,14 +8000,26 @@ class App:
         for kind in FRAGMENT_KINDS + SERUM_KINDS:
             self.loot_labels[kind].configure(text=str(counts.get(kind, 0)))
 
+    def _paint_reset(self, hot=False):
+        """Red bin. A second click is armed for 3s: the bin turns brighter on a red pad."""
+        img = self.reset_img_hot if (hot or self.reset_armed) else self.reset_img
+        try:
+            if img is not None:
+                self.reset_btn.configure(image=img, bg="#3f1d24" if self.reset_armed else self.CARD)
+            else:
+                self.reset_btn.configure(fg="#f87171" if (hot or self.reset_armed) else "#ef4444",
+                                         bg="#3f1d24" if self.reset_armed else self.CARD)
+        except tk.TclError:
+            pass
+
     def on_reset_click(self, _e=None):
-        """First click arms the button, a second click within 3s erases everything."""
+        """First click arms the bin, a second click within 3s erases everything."""
         if self.reset_armed:
             self.disarm_reset()
             reset_stats()
         else:
             self.reset_armed = True
-            self.reset_btn.configure(text="Click again to erase these stats", fg="#f87171")
+            self._paint_reset(True)
             self.reset_job = self.root.after(3000, self.disarm_reset)
 
     def disarm_reset(self):
@@ -4438,7 +8030,7 @@ class App:
                 pass
             self.reset_job = None
         self.reset_armed = False
-        self.reset_btn.configure(text="Reset stats", fg=self.SUB)
+        self._paint_reset(False)
 
     def build_log(self):
         c = self.card("ACTIVITY", expand=True)
@@ -4456,6 +8048,7 @@ class App:
         self.log_text.tag_configure("err", foreground="#f87171")
         self.log_text.tag_configure("good", foreground="#34d399")
         self.log_text.tag_configure("info", foreground=self.ACCENT_SOFT)
+        self.log_text.tag_configure("warn", foreground="#facc15", font=(App.MONO, 9, "bold"))
 
     def keep_settings_on_top(self, _event=None):
         """The settings window stays above the main window, even when that one is always on top."""
@@ -4470,6 +8063,8 @@ class App:
         if win is None:
             return
         try:
+            if win.state() == "withdrawn":
+                return                   # hidden behind a sub window (Less windows)
             win.lift()                   # it is owned by the main window and topmost already
         except tk.TclError:
             pass
@@ -4503,18 +8098,9 @@ class App:
         upd.bind("<Enter>", lambda _e: upd.configure(fg=self.TEXT))
         upd.bind("<Leave>", lambda _e: upd.configure(fg=self.SUB))
 
-        self.reset_btn = tk.Label(foot, text="Reset stats", font=(App.FONT, 9),
-                                  fg=self.SUB, bg=self.BG, cursor="hand2")
-        self.reset_btn.pack(side="right")
-        self.reset_btn.bind("<Button-1>", self.on_reset_click)
-        self.reset_btn.bind("<Enter>", lambda _e: self.reset_btn.configure(
-            fg="#f87171" if self.reset_armed else self.TEXT))
-        self.reset_btn.bind("<Leave>", lambda _e: self.reset_btn.configure(
-            fg="#f87171" if self.reset_armed else self.SUB))
-
         self.settings_btn = tk.Label(foot, text="\u2699  Settings", font=(App.FONT, 9),
                                      fg=self.SUB, bg=self.BG, cursor="hand2")
-        self.settings_btn.pack(side="right", padx=(0, 16))
+        self.settings_btn.pack(side="right")
         self.settings_btn.bind("<Button-1>", lambda _e: self.open_settings())
         self.settings_btn.bind("<Enter>", lambda _e: self.settings_btn.configure(fg=self.TEXT))
         self.settings_btn.bind("<Leave>", lambda _e: self.settings_btn.configure(fg=self.SUB))
@@ -4546,7 +8132,7 @@ class App:
         self.step_count.configure(
             text="" if idx < 0 else f"Step {idx + 1} of {len(step_names())}")
 
-    def add_log(self, msg):
+    def add_log(self, msg, style=None):
         t = self.log_text
         t.configure(state="normal")
         t.insert("end", time.strftime("%H:%M:%S") + "   ", "ts")
@@ -4565,6 +8151,8 @@ class App:
             tag = "info"
         else:
             tag = ""
+        if style:
+            tag = style
         t.insert("end", msg + "\n", tag)
         lines = int(t.index("end-1c").split(".")[0])
         if lines > 300:
@@ -4575,7 +8163,7 @@ class App:
     def handle(self, e):
         kind = e[0]
         if kind == "log":
-            self.add_log(e[1])
+            self.add_log(e[1], e[2] if len(e) > 2 else None)
         elif kind == "now":
             self.now_title.configure(text=e[1])
             self.now_detail.configure(text=e[2])
@@ -4657,6 +8245,7 @@ class App:
             return
         m = self.mini = tk.Toplevel(self.root, bg=self.CARD, highlightbackground=self.BORDER,
                                     highlightthickness=self.CARD_BW)
+        m.withdraw()                        # built + placed unseen, shown at the end
         m.overrideredirect(True)            # no title bar / taskbar button
         m.attributes("-topmost", True)
         self.mini_labels = {}
@@ -4686,7 +8275,7 @@ class App:
             row = tk.Frame(box, bg=self.CARD)
             row.pack()
             icons = dict(self.MINI_ICONS, **(self.MINI_RAID_ICONS
-                                             if settings["family"] == "Female Raid" else {}))
+                                             if raid_counting() else {}))
             icon = emoji_icon(icons[key], px) if key in icons else None
             if key in UI_WORDS:        # Missions / Scrolls -> Raids / Vessels, like the window
                 caption = ui_word(key)
@@ -4710,6 +8299,7 @@ class App:
         self.mini_stepper.pack(fill="x", padx=10, pady=(0, 8))
         self.mini_stepper.set_index(self.step_idx)
         self.set_mini_paused(self.pill_key == "paused")   # also places the bar
+        m.deiconify()
         self.root.withdraw()
 
     def set_mini_paused(self, on):
@@ -4736,7 +8326,7 @@ class App:
             return
         self.mini.destroy()
         self.mini = None
-        self.root.deiconify()
+        reveal_window(self.root)
 
     def on_update_result(self, manual, info, error):
         _update["busy"] = False
@@ -4780,6 +8370,7 @@ class App:
     def open_settings(self):
         if self.settings_win is not None:
             self.settings_win.deiconify()
+            expand_if_collapsed(self.settings_win)       # rolled up to its bar: roll it back down
             self.settings_win.attributes("-topmost", True)
             self.settings_win.lift()
             self.settings_win.focus_force()
@@ -4846,6 +8437,11 @@ class App:
             self.settings_win.close()
         request_stop()
         try:
+            save_stats()            # write the latest state, then keep a backup of both json files
+            save_backups()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             keyboard.unhook_all()
         except Exception:
             pass
@@ -4885,13 +8481,14 @@ class ModernDropdown(tk.Frame):
     WIP_BG, WIP_FG = "#2e2410", "#fbbf24"
     BETA_BG, BETA_FG = "#10223d", "#60a5fa"
 
-    def __init__(self, parent, items, value, on_change):
+    def __init__(self, parent, items, value, on_change, provider=None):
         super().__init__(parent, bg=self.BG, cursor="hand2", highlightthickness=1,
                          highlightbackground=self.EDGE, highlightcolor=self.EDGE)
         self.items = {it[0]: it for it in items}
         self.order = [it[0] for it in items]
         self.value = value if value in self.items else self.order[0]
         self.on_change = on_change
+        self.provider = provider    # optional: called each time the list opens (new / deleted entries)
         self.popup = None
         self.row = None
         self.render_trigger()
@@ -4950,11 +8547,27 @@ class ModernDropdown(tk.Frame):
         edge = self.ACCENT if (on or self.popup) else self.EDGE
         self.configure(highlightbackground=edge, highlightcolor=edge)
 
+    def set_items(self, items, value=None, notify=False):
+        """Swap the entries. value=None keeps the pick (falls back to the first entry if it is gone)."""
+        old = self.items
+        self.items = {it[0]: it for it in items}
+        self.order = [it[0] for it in items]
+        want = self.value if value is None else value
+        new = want if want in self.items else self.order[0]
+        changed = new != self.value
+        self.value = new
+        if changed or value is not None or old.get(new) != self.items.get(new):
+            self.render_trigger()
+        if changed and notify:
+            self.on_change(new)
+
     # ----- open state -----
     def toggle(self):
         if self.popup is not None:
             self.close_popup()
             return
+        if self.provider is not None:
+            self.set_items(self.provider(), notify=True)
         self.update_idletasks()
         x = self.winfo_rootx()
         y = self.winfo_rooty() + self.winfo_height() + 4
@@ -4962,6 +8575,7 @@ class ModernDropdown(tk.Frame):
         pop.withdraw()                         # hidden until it is sized + placed (no flicker)
         pop.overrideredirect(True)
         pop.attributes("-topmost", True)      # stays above the always-on-top settings window
+        pop.attributes("-alpha", 0.0)
         pop.configure(bg=self.EDGE)
         inner = tk.Frame(pop, bg=self.BG)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
@@ -4980,6 +8594,8 @@ class ModernDropdown(tk.Frame):
         self.popup = pop
         self.hover(True)
         pop.deiconify()
+        pop.update_idletasks()
+        pop.attributes("-alpha", 1.0)
         pop.lift()
         pop.focus_force()
 
@@ -5078,14 +8694,14 @@ class ThemeCard(tk.Canvas):
 class SettingsWindow(tk.Toplevel):
     """Settings: Keybinds / Discord / Configs / UI. Every change is saved right away
     (into the same json as the stats)."""
-    TABS = (("keys", "Keybinds"), ("discord", "Discord"), ("family", "Configs"),
-            ("themes", "UI"))
+    TABS = (("keys", "Keybinds"), ("family", "Configs"), ("recovery", "Recovery"),
+            ("discord", "Discord"), ("themes", "UI"))
     UID_HELP = ("Discord > Settings > Advanced > Developer Mode on, then right-click "
                 "your name > Copy User ID.")
 
     def __init__(self, app):
         super().__init__(app.root)
-        self.withdraw()     # build everything hidden, then show it once - no flicker
+        prepare_window(self)    # build everything hidden, then show it once - no flicker
         self.app = app
         self.capturing = None       # bind id waiting for a key press
         self.capture_hook = None
@@ -5113,7 +8729,7 @@ class SettingsWindow(tk.Toplevel):
         h = min(self.winfo_reqheight(), max(380, self.winfo_screenheight() - 120))
         self.geometry(f"460x{h}+{x}+{max(0, min(y, self.winfo_screenheight() - h - 60))}")
         style_title_bar(self, App.BG)
-        self.deiconify()
+        reveal_window(self)
         self.lift()
         self.attributes("-topmost", True)
         self.focus_force()
@@ -5122,7 +8738,8 @@ class SettingsWindow(tk.Toplevel):
         """(Re)build every widget - on open, and again when the theme changes."""
         self.cancel_capture()
         for child in self.winfo_children():
-            if isinstance(child, (AssetOverrideWindow, ConfigEditorWindow, GuideWindow)):
+            if isinstance(child, (AssetOverrideWindow, ConfigEditorWindow, GuideWindow,
+                                  FailsafeConfigWindow, ReconnectConfigWindow)):
                 continue
             child.destroy()
         self.key_buttons, self.pages, self.tab_widgets = {}, {}, {}
@@ -5134,11 +8751,14 @@ class SettingsWindow(tk.Toplevel):
         # the pages sit in a scrollable area: the window can be resized, a scrollbar shows when
         # the content no longer fits
         body = tk.Frame(self, bg=App.BG)
-        body.pack(side="top", fill="both", expand=True, padx=(18, 8))
+        body.pack(side="top", fill="both", expand=True, padx=(18, 4))
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
         self.canvas = tk.Canvas(body, bg=App.BG, highlightthickness=0, bd=0)
         self.vscroll = ttk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
+        # the scrollbar's column keeps its width even while the bar is hidden: the pages then
+        # keep the same width on every tab, so switching tabs never re-wraps / jumps the text
+        body.columnconfigure(1, minsize=max(12, self.vscroll.winfo_reqwidth()))
         self.canvas.configure(yscrollcommand=self.vscroll.set)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.vscroll.grid(row=0, column=1, sticky="ns")
@@ -5156,19 +8776,15 @@ class SettingsWindow(tk.Toplevel):
         self.build_keys(self.pages["keys"])
         self.build_discord(self.pages["discord"])
         self.build_family(self.pages["family"])
+        self.build_recovery(self.pages["recovery"])
         self.build_themes(self.pages["themes"])
         self.update_idletasks()
-        # opens just tall enough to show everything down to the Fix image detection "Open" button;
-        # the rest of the page (and every other page) is reached by scrolling
-        full = inner.winfo_reqheight()
+        # opens tall enough to show the whole Configs tab (capped to the screen in __init__);
+        # a taller page on another tab is reached by scrolling
         try:
-            y, w = self.asset_open_btn.winfo_height(), self.asset_open_btn
-            while w is not inner and w is not None:
-                y += w.winfo_y()
-                w = w.master
-            shown = min(full, y + 12)
-        except (AttributeError, tk.TclError):
-            shown = full
+            shown = self.pages["family"].winfo_reqheight()
+        except (KeyError, tk.TclError):
+            shown = inner.winfo_reqheight()
         self.canvas.configure(height=shown)
 
         # footer: the status line on the left, Changelog + GitHub on the right
@@ -5253,11 +8869,19 @@ class SettingsWindow(tk.Toplevel):
         """The theme changed: rebuild this window in the new look (same place, same size)."""
         self.commit()
         old_w, old_h = self.winfo_width(), self.winfo_height()
+        try:
+            self.attributes("-alpha", 0.0)      # rebuilt unseen
+        except tk.TclError:
+            pass
         self.build_ui(tab)
         self.update_idletasks()
         # keep the size it had; it only grows if the new look really needs more room
         self.geometry(f"{max(old_w, self.winfo_reqwidth())}x{max(old_h, self.winfo_reqheight())}")
-        style_title_bar(self, App.BG)
+        style_title_bar(self, App.BG)   # (this also lets Tk paint everything once, still unseen)
+        try:
+            self.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
         self.app.keep_settings_on_top()
 
     # ----- look -----
@@ -5296,10 +8920,14 @@ class SettingsWindow(tk.Toplevel):
 
     def flat_button(self, parent, text, command):
         b = tk.Label(parent, text=text, font=(App.FONT, 9, "bold"), fg=App.ACCENT_TEXT,
-                     bg=App.ACCENT_BG, padx=12, pady=5, cursor="hand2")
+                     bg=App.ACCENT_BG, padx=14, pady=6, cursor="hand2",
+                     highlightthickness=1, highlightbackground=App.ACCENT_BG,
+                     highlightcolor=App.ACCENT_BG)
         b.bind("<Button-1>", lambda _e: command())
-        b.bind("<Enter>", lambda _e: b.configure(bg=App.ACCENT_BG_HOVER))
-        b.bind("<Leave>", lambda _e: b.configure(bg=App.ACCENT_BG))
+        b.bind("<Enter>", lambda _e: b.configure(bg=App.ACCENT_BG_HOVER,
+                                                 highlightbackground=App.ACCENT_LINE))
+        b.bind("<Leave>", lambda _e: b.configure(bg=App.ACCENT_BG,
+                                                 highlightbackground=App.ACCENT_BG))
         return b
 
     def hint(self, parent, text="", color=None):
@@ -5319,23 +8947,65 @@ class SettingsWindow(tk.Toplevel):
             lbl = tk.Label(cell, text=text, font=(App.FONT, 11, "bold"), fg=App.SUB,
                            bg=App.BG, cursor="hand2")
             lbl.pack(fill="x")
-            line = tk.Frame(cell, height=2, bg=App.BG)
-            line.pack(fill="x", pady=(3, 0))
+            line = tk.Frame(cell, height=3, bg=App.BG)
+            line.pack(fill="x", pady=(5, 0))
             for w in (cell, lbl):
                 w.bind("<Button-1>", lambda _e, k=key: self.show_tab(k))
             self.tab_widgets[key] = (lbl, line)
 
     def show_tab(self, key):
         self.cancel_capture()
-        for k, (lbl, line) in self.tab_widgets.items():
-            on = k == key
-            lbl.configure(fg=App.TEXT if on else App.SUB)
-            line.configure(bg=App.ACCENT if on else App.BG)
+        prev = getattr(self, "cur_tab", None)
+        job = getattr(self, "tab_job", None)
+        if job:                              # a switch still animating: finish it at once
+            try:
+                self.after_cancel(job)
+                self.canvas.coords(self.inner_id, 0, 0)
+            except tk.TclError:
+                pass
+            self.tab_job = None
+        animate = animations_on() and prev in self.pages and prev != key
+        if not animate:
+            for k, (lbl, line) in self.tab_widgets.items():
+                on = k == key
+                lbl.configure(fg=App.TEXT if on else App.SUB)
+                line.configure(bg=App.ACCENT if on else App.BG)
         self.pages[key].tkraise()
         self.cur_tab = key
         self.canvas.yview_moveto(0)          # every page starts at its top
         self.on_size()                       # scroll extent / scrollbar follow this page
         self.say("")
+        if animate:
+            self.animate_tab(prev, key)
+
+    def animate_tab(self, old, new, steps=9, delay=14, dx=18):
+        """Tab switch: the new page slides in a few pixels while the tab names / underlines
+        fade between their two colours."""
+        def paint(k):
+            for name, (lbl, line) in self.tab_widgets.items():
+                if name == new:
+                    lbl.configure(fg=mix_color(App.SUB, App.TEXT, k))
+                    line.configure(bg=mix_color(App.BG, App.ACCENT, k))
+                elif name == old:
+                    lbl.configure(fg=mix_color(App.TEXT, App.SUB, k))
+                    line.configure(bg=mix_color(App.ACCENT, App.BG, k))
+                else:
+                    lbl.configure(fg=App.SUB)
+                    line.configure(bg=App.BG)
+            self.canvas.coords(self.inner_id, round(dx * (1 - k)), 0)
+
+        def step(i=1):
+            try:
+                paint(_ease_out(min(1.0, i / steps)))
+            except (tk.TclError, ValueError):
+                self.tab_job = None
+                return
+            self.tab_job = self.after(delay, step, i + 1) if i < steps else None
+        try:
+            paint(0)
+        except (tk.TclError, ValueError):
+            return
+        step()
 
     # ----- keybinds tab -----
     def build_keys(self, page):
@@ -5486,6 +9156,12 @@ class SettingsWindow(tk.Toplevel):
                       "Send the Discord messages with a webhook, or with a bot - a bot can also be "
                       "controlled from Discord with commands like !start, !pause and !stop.")
         self.check(c, "Use a bot instead of a webhook", self.v_bot, self.on_bot_toggle)
+        self.book_img = book_icon(App.ACCENT_TEXT, max(14, round(15 * max(1.0, self.winfo_fpixels("1i") / 96))))
+        guide_btn = self.flat_button(c, " Guide" if self.book_img else "Guide",
+                                     lambda: self.open_guide_window("Discord"))
+        if self.book_img is not None:
+            guide_btn.configure(image=self.book_img, compound="left")
+        guide_btn.pack(anchor="w", pady=(10, 0))
 
         c = self.card(page, "WEBHOOK", "Optional. Leave the URL empty to keep Discord off.")
         self.wh_outer = c.master
@@ -5639,9 +9315,15 @@ class SettingsWindow(tk.Toplevel):
         # section 1: abilities (the family)
         self.v_family = tk.StringVar(value=settings["family"])
         c = self.card(page, "ABILITIES")
-        items = [(f, FAMILY_LABELS[f], FAMILY_BADGES[f], FAMILY_TAGS.get(f)) for f in FAMILIES]
-        self.family_dd = ModernDropdown(c, items, settings["family"], self.on_family_pick)
-        self.family_dd.pack(fill="x")
+        dd_row = tk.Frame(c, bg=App.CARD)
+        dd_row.pack(fill="x")
+        self.family_dd = ModernDropdown(dd_row, family_items(), settings["family"],
+                                        self.on_family_pick, provider=family_items)
+        self.family_dd.pack(side="left", fill="x", expand=True)
+        self.add_macro_btn = self.square_button(dd_row, "+", self.open_macro_editor)
+        self.add_macro_btn.pack(side="left", fill="y", padx=(8, 0))
+        self.edit_macro_btn = self.square_button(dd_row, "Edit", self.edit_current_macro)
+        self.update_edit_btn()
         btn_row = tk.Frame(c, bg=App.CARD)
         btn_row.pack(anchor="w", pady=(10, 0))
         self.flat_button(btn_row, "Edit configs", self.open_config_window).pack(side="left")
@@ -5652,6 +9334,8 @@ class SettingsWindow(tk.Toplevel):
             guide_btn.configure(image=self.book_img, compound="left")
         guide_btn.pack(side="left", padx=(8, 0))
         self.hint(c, "Every timing of the macro: movement and the three ability configs.")
+        self.hint(c, "+ makes your own macro: write it as a pseudo-script or record it. It is saved as "
+                     "a .ymir file in Documents/Ymir Macro/Custom-Macros - send that file to share it.")
 
         # section 2: movement while shifted (step 9)
         self.v_move_shifted = tk.StringVar(value=settings["move_shifted"])
@@ -5672,18 +9356,28 @@ class SettingsWindow(tk.Toplevel):
         self.v_fs_x = tk.StringVar(value="" if fs["click_x"] is None else str(fs["click_x"]))
         self.v_fs_y = tk.StringVar(value="" if fs["click_y"] is None else str(fs["click_y"]))
         self.v_fs_look = tk.BooleanVar(value=bool(fs["look_down"]))
+        self.v_fs_shiftlock = tk.BooleanVar(value=bool(fs["shiftlock"]))
         for var in (self.v_fs_min, self.v_fs_sec, self.v_fs_x, self.v_fs_y):
             var.trace_add("write", lambda *_: self.save_soon())
+        self.v_fs_look.trace_add("write", lambda *_: self.save_soon())
+        self.v_fs_shiftlock.trace_add("write", lambda *_: self.save_soon())
 
         self.v_chest = {}
+        self._chest_loading = False
+        self._chest_section = "Female Raid"
         for key in ("chest1", "chest2"):
-            cur = tv("Female Raid", key)
-            vx = tk.StringVar(value="" if cur is None else str(cur[0]))
-            vy = tk.StringVar(value="" if cur is None else str(cur[1]))
+            vx = tk.StringVar()
+            vy = tk.StringVar()
             for v in (vx, vy):
                 v.trace_add("write", lambda *_: self.save_soon())
             self.v_chest[key] = (vx, vy)
-        self._chest_saved = {k: tv("Female Raid", k) for k in self.v_chest}
+        self._chest_saved = {k: None for k in self.v_chest}
+        aim = tv("Colossal Raid", "aim")
+        self.v_aim_x = tk.StringVar(value="" if aim is None else str(aim[0]))
+        self.v_aim_y = tk.StringVar(value="" if aim is None else str(aim[1]))
+        for v in (self.v_aim_x, self.v_aim_y):
+            v.trace_add("write", lambda *_: self.save_soon())
+        self._aim_saved = aim
         self.fs_slot = tk.Frame(page, bg=page.cget("bg"))
         self.fs_slot.pack(fill="x")
         self.build_fs_slot()
@@ -5694,39 +9388,129 @@ class SettingsWindow(tk.Toplevel):
                       hot=True)
         self.asset_open_btn = self.flat_button(a, "Open", self.open_asset_window)
         self.asset_open_btn.pack(anchor="w")
-        tk.Frame(a, height=10, bg=App.CARD).pack()
-        self.v_fix_loot = tk.BooleanVar(value=bool(settings.get("fix_loot")))
-        row = tk.Frame(a, bg=App.CARD)
-        row.pack(fill="x", pady=(0, 2))
-        sw = ToggleSwitch(row, self.v_fix_loot, self.on_fix_loot, parent_bg=App.CARD)
-        sw.pack(side="right")
-        lbl = tk.Label(row, text="Fix loot tracking", font=(App.FONT, 10), fg=App.TEXT,
-                       bg=App.CARD, anchor="w", cursor="hand2")
-        lbl.pack(side="left")
-        lbl.bind("<Button-1>", sw.flip)
-        tk.Label(row, text="Beta", font=(App.FONT, 7, "bold"), fg=ModernDropdown.BETA_FG,
-                 bg=ModernDropdown.BETA_BG, padx=6, pady=1).pack(side="left", padx=(8, 0))
-        self.hint(a, "Some UIs let you resize the loot drops, so the loot pictures no longer match. "
-                     "When on, every loot icon is looked for at many sizes. Costs a little extra time "
-                     "when the mission ends. Off by default.", App.TEXT)
 
-    def on_fix_loot(self):
-        settings["fix_loot"] = bool(self.v_fix_loot.get())
-        save_stats()
+
+    # ----- custom macros (the "+" next to the config dropdown) -----
+    def square_button(self, parent, text, command):
+        """A small button that looks like the dropdown next to it."""
+        one = len(text) == 1
+        b = tk.Label(parent, text=text, font=(App.FONT, 15 if one else 9, "bold"),
+                     fg=ModernDropdown.ACCENT, bg=ModernDropdown.BG, width=3 if one else 5,
+                     cursor="hand2", highlightthickness=1,
+                     highlightbackground=ModernDropdown.EDGE, highlightcolor=ModernDropdown.EDGE)
+        b.bind("<Button-1>", lambda _e: command())
+        b.bind("<Enter>", lambda _e: b.configure(highlightbackground=ModernDropdown.ACCENT))
+        b.bind("<Leave>", lambda _e: b.configure(highlightbackground=ModernDropdown.EDGE))
+        return b
+
+    def update_edit_btn(self):
+        """The Edit button only exists while one of your own macros is picked."""
+        if is_custom(self.v_family.get()):
+            self.edit_macro_btn.pack(side="left", fill="y", padx=(8, 0))
+        else:
+            self.edit_macro_btn.pack_forget()
+
+    def open_macro_editor(self, key=None):
+        win = getattr(self, "macro_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.deiconify()
+                win.lift()
+                win.focus_force()
+                return
+        except tk.TclError:
+            pass
+        self.macro_win = MacroEditorWindow(self, key if is_custom(key) else None)
+
+    def edit_current_macro(self):
+        self.open_macro_editor(self.v_family.get())
+
+    def macro_saved(self, key):
+        """The editor saved a macro: list it and pick it."""
+        self.v_family.set(key)
+        self.family_dd.set_items(family_items(), key)
+        self.commit()
+        self.update_edit_btn()
+        self.build_fs_slot()
+
+    def macro_deleted(self, key):
+        if self.v_family.get() == key:
+            self.v_family.set(DEFAULT_FAMILY)
+        self.family_dd.set_items(family_items(), self.v_family.get())
+        self.commit()
+        self.update_edit_btn()
+        self.build_fs_slot()
 
     def build_fs_slot(self):
-        """Failsafe card for missions, chest spots card while Female Raid is picked."""
+        """The chest spots card (Female Raid, or a custom macro that opens chests). The failsafe
+        itself lives in the Recovery tab."""
         for w in self.fs_slot.winfo_children():
             w.destroy()
-        if settings["family"] == "Female Raid":
-            self.build_chest_card(self.fs_slot)
+        fam = settings["family"]
+        if fam in BUILTIN_RAIDS or (is_custom(fam) and (
+                custom_macro_type(fam) == "raid" or custom_uses_chest(fam))):
+            self.load_chest_vars()
+            self.build_chest_card(self.fs_slot)         # openchest() clicks these spots
         else:
-            self.build_failsafe_card(self.fs_slot)
+            # Tk keeps the old size of a frame whose last child was destroyed - that left an empty
+            # gap where the chest card was. Ask for a 1 px frame again.
+            self.fs_slot.configure(height=1)
+        try:
+            self.after_idle(self.on_size)               # the page / scroll height follows
+        except tk.TclError:
+            pass
+
+    def build_recovery(self, page):
+        """Recovery tab: what happens when something goes wrong - the failsafe and Reconnect."""
+        self.build_failsafe_card(page)
+        self.build_reconnect_card(page)
+
+    def build_reconnect_card(self, parent):
+        f = self.card(parent, "RECONNECT",
+                      "Rejoins the game and clicks back into a mission / raid when you disconnect, "
+                      "when the failsafe has been rescuing for 2 minutes, or on the bot command "
+                      "!reconnect. Off by default - Configure it first.")
+        row = tk.Frame(f, bg=App.CARD)
+        row.pack(fill="x", pady=(10, 0))
+        self.reconnect_status = tk.Label(row, text="", font=(App.FONT, 10), anchor="w",
+                                         bg=App.CARD)
+        self.reconnect_status.pack(side="left")
+        self.flat_button(row, "Configure", self.open_reconnect_config).pack(side="right")
+        self.update_reconnect_status()
+
+    def update_reconnect_status(self):
+        lbl = getattr(self, "reconnect_status", None)
+        if lbl is None:
+            return
+        on = settings["reconnect"]["enabled"]
+        incomplete = on and bool(reconnect_missing())     # e.g. the macro was switched to Raids
+        try:
+            if incomplete:
+                lbl.configure(text="Reconnect: Off - fill in the " + reconnect_macro_tab()
+                                   + " tab for this macro", fg="#fbbf24")
+            else:
+                lbl.configure(text="Reconnect: On" if on else "Reconnect: Off",
+                              fg="#34d399" if on else App.SUB)
+        except tk.TclError:
+            pass
+
+    def open_reconnect_config(self):
+        win = getattr(self, "rc_cfg_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.lift()
+                win.focus_force()
+                return
+        except tk.TclError:
+            pass
+        self.rc_cfg_win = ReconnectConfigWindow(self)
 
     def build_failsafe_card(self, parent):
+        fs = settings["failsafe"]
         f = self.card(parent, "FAILSAFE",
                       "If a mission lasts longer than the time below, the macro spams ability 2, "
-                      "waits 15s and clicks until the retry button shows up.")
+                      "waits 15s and clicks until the retry button shows up. Female Raid has its "
+                      "own 3 min raid failsafe (the wait time below isn't used there).")
 
         def spin(parent, var, hi, unit):
             sp = tk.Spinbox(parent, from_=0, to=hi, width=4, textvariable=var,
@@ -5745,7 +9529,7 @@ class SettingsWindow(tk.Toplevel):
         spin(row, self.v_fs_min, MAX_FAILSAFE_MINUTES, "min")
         spin(row, self.v_fs_sec, 59, "s")
         self.hint(f, f"How long a mission can run before the failsafe triggers "
-                     f"(default 2 min 0 s, minimum {MIN_FAILSAFE_SECONDS}s).")
+                     f"(default 2 min 0 s, minimum 1 min 30 s).")
 
         row = tk.Frame(f, bg=App.CARD)
         row.pack(fill="x", pady=(10, 2))
@@ -5768,27 +9552,56 @@ class SettingsWindow(tk.Toplevel):
         reset.bind("<Button-1>", lambda _e: self.clear_failsafe_spot())
         reset.bind("<Enter>", lambda _e: reset.configure(fg=App.TEXT))
         reset.bind("<Leave>", lambda _e: reset.configure(fg=App.SUB))
-        self.hint(f, "Where the failsafe clicks. Empty = middle of the X axis, 80% down the Y axis; "
+        self.hint(f, "Where the failsafe clicks. Empty = middle of the X axis, 83% down the Y axis; "
                      "a picked coordinate overrides it. Tip: pick a spot near the HP bar.")
 
         row = tk.Frame(f, bg=App.CARD)
         row.pack(fill="x", pady=(14, 2))
-        sw = ToggleSwitch(row, self.v_fs_look, self.commit, parent_bg=App.CARD)
+        tk.Label(row, text="Look down", font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
+                 anchor="w").pack(side="left")
+        self.flat_button(row, "Configure", self.open_failsafe_config).pack(side="right")
+        tb = self.flat_button(row, "Test", self.toggle_failsafe_test)
+        tb.pack(side="right", padx=(0, 8))
+        self.fs_test_btns = [tb]
+        self.hint(f, "Before clicking: press ctrl, move the mouse down, press ctrl again (off by "
+                     "default). Configure turns it on and sets the time / pixels. Test runs only the "
+                     "look down + clicking part, 3s after you press it - click into Roblox first.")
+
+        row = tk.Frame(f, bg=App.CARD)
+        row.pack(fill="x", pady=(10, 2))
+        self.v_fs_shiftlock = tk.BooleanVar(value=bool(fs["shiftlock"]))
+        sw = ToggleSwitch(row, self.v_fs_shiftlock, self.save_soon, parent_bg=App.CARD)
         sw.pack(side="right")
-        lbl = tk.Label(row, text="Look down", font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
-                       anchor="w", cursor="hand2")
+        lbl = tk.Label(row, text="Shift lock", font=(App.FONT, 10), fg=App.TEXT,
+                       bg=App.CARD, anchor="w", cursor="hand2")
         lbl.pack(side="left")
         lbl.bind("<Button-1>", sw.flip)
-        self.hint(f, "Before clicking: press ctrl, move the mouse down, press ctrl again. Off by "
-                     "default - turn it on if the failsafe needs the camera to look at the ground. "
-                     "Some setups look up instead, so leave it off if that happens to you.")
+        self.hint(f, "On: the failsafe looks down then waits before clicking (useful with shift "
+                     "lock on). Off: the failsafe clicks straight away without looking down "
+                     "(off by default).")
+        self.hint(f, "Adaptation not recommended", color=App.SUB).configure(font=(App.FONT, 7))
+
+    def load_chest_vars(self):
+        """Fill the chest boxes (the chest coordinates are the same for Female Raid and Colossal Raid)."""
+        sec = raid_timing_section()
+        self._chest_section = sec
+        self._chest_loading = True
+        try:
+            saved = {}
+            for key, (vx, vy) in self.v_chest.items():
+                cur = tv(sec, key)
+                saved[key] = cur
+                vx.set("" if cur is None else str(cur[0]))
+                vy.set("" if cur is None else str(cur[1]))
+            self._chest_saved = saved
+        finally:
+            self._chest_loading = False
 
     def build_chest_card(self, parent):
-        """Female Raid: where the chests are on the screen (the same two coordinates as
-        the Female Raid timings)."""
+        """Where the raid clicks to open the chests, plus the Colossal Raid aim spot."""
         c = self.card(parent, "CHEST LOCATIONS",
-                      "Where the raid clicks to open the chests. Click Pick spot, then click on the "
-                      "chest on your screen.")
+                      "Where the raid clicks to open the chests (the same for Female Raid and "
+                      "Colossal Raid). Click Pick spot, then click on the chest on your screen.")
         title = c.winfo_children()[0]               # the card title: put a yellow ! next to it
         head = tk.Frame(c, bg=App.CARD)
         head.pack(fill="x", before=title)
@@ -5798,6 +9611,29 @@ class SettingsWindow(tk.Toplevel):
                                    bg=App.CARD)
         self.chest_warn.pack(side="left", padx=(6, 0))
         self.update_chest_warning()
+        if settings["family"] == "Colossal Raid":
+            row = tk.Frame(c, bg=App.CARD)
+            row.pack(fill="x", pady=(8, 2))
+            tk.Label(row, text="Aim", font=(App.FONT, 10), fg=App.TEXT,
+                     bg=App.CARD).pack(side="left", padx=(0, 10))
+            for axis, var in (("X", self.v_aim_x), ("Y", self.v_aim_y)):
+                tk.Label(row, text=axis, font=(App.FONT, 9), fg=App.SUB,
+                         bg=App.CARD).pack(side="left", padx=(0, 4))
+                e = tk.Entry(row, textvariable=var, width=6, font=(App.FONT, 10), justify="center",
+                             bg=App.LOGBG, fg=App.TEXT, insertbackground=App.TEXT, relief="flat",
+                             highlightthickness=1, highlightbackground=App.BORDER,
+                             highlightcolor=App.ACCENT)
+                e.pack(side="left", ipady=3, padx=(0, 10))
+            row2 = tk.Frame(c, bg=App.CARD)
+            row2.pack(fill="x", pady=(4, 0))
+            self.flat_button(row2, "Pick spot", self.pick_aim_spot).pack(side="left")
+            clear = tk.Label(row2, text="Clear", font=(App.FONT, 9), fg=App.SUB, bg=App.CARD,
+                             cursor="hand2")
+            clear.pack(side="left", padx=(14, 0))
+            clear.bind("<Button-1>", lambda _e: self.clear_aim_spot())
+            clear.bind("<Enter>", lambda _e, w=clear: w.configure(fg=App.TEXT))
+            clear.bind("<Leave>", lambda _e, w=clear: w.configure(fg=App.SUB))
+            self.hint(c, "Before ability 1 the mouse moves to this spot. Leave it empty to skip the move.")
         for key, label in (("chest1", "Chest 1"), ("chest2", "Chest 2")):
             vx, vy = self.v_chest[key]
             row = tk.Frame(c, bg=App.CARD)
@@ -5822,8 +9658,9 @@ class SettingsWindow(tk.Toplevel):
             clear.bind("<Button-1>", lambda _e, k=key, l=label: self.clear_chest_spot(k, l))
             clear.bind("<Enter>", lambda _e, w=clear: w.configure(fg=App.TEXT))
             clear.bind("<Leave>", lambda _e, w=clear: w.configure(fg=App.SUB))
+        fam = self._chest_section
         self.hint(c, "Chest 1 is needed for the raid. Whether chest 2 is opened too is set in "
-                     "Edit configs > Female Raid.")
+                     f"Edit configs > {fam}.")
 
     def update_chest_warning(self):
         """Yellow ! next to CHEST LOCATIONS while the Chest 1 coordinate is not provided."""
@@ -5832,7 +9669,8 @@ class SettingsWindow(tk.Toplevel):
             return
         try:
             vx, vy = self.v_chest["chest1"]
-            valid, val = parse_spot_text(CONFIG_INDEX["Female Raid"]["chest1"], [vx.get(), vy.get()])
+            valid, val = parse_spot_text(CONFIG_INDEX[self._chest_section]["chest1"],
+                                         [vx.get(), vy.get()])
             if valid and val is not None:
                 lbl.configure(text="")
             else:
@@ -5854,44 +9692,91 @@ class SettingsWindow(tk.Toplevel):
         self.commit()
         self.say(f"{label} cleared", good=True)
 
+    def pick_aim_spot(self):
+        def picked(x, y):
+            self.v_aim_x.set(str(x))
+            self.v_aim_y.set(str(y))
+            self.commit()
+            self.say(f"Aim location set to {x}, {y}", good=True)
+        pick_screen_spot(self, "Click the aim spot (spam-clicked while shifting and during shifted ability 3)   (Esc to cancel)", picked)
+
+    def clear_aim_spot(self):
+        self.v_aim_x.set("")
+        self.v_aim_y.set("")
+        self.commit()
+        self.say("Aim location cleared", good=True)
+
+    def commit_aim(self):
+        """Save the Colossal Raid aim spot. An unchanged box never overwrites a newer value."""
+        if not hasattr(self, "v_aim_x"):
+            return False
+        spec = CONFIG_INDEX["Colossal Raid"]["aim"]
+        valid, val = parse_spot_text(spec, [self.v_aim_x.get(), self.v_aim_y.get()])
+        if not valid or val == self._aim_saved:
+            return False
+        self._aim_saved = val
+        store = settings["timings"].setdefault("Colossal Raid", {})
+        if val == spec[3]:
+            store.pop("aim", None)
+        else:
+            store["aim"] = val
+        if not store:
+            settings["timings"].pop("Colossal Raid", None)
+        return True
+
     def commit_chests(self):
-        """Save the chest spots into the Female Raid timings (same place as Edit configs). Only a
-        changed spot is written, so an older value in these boxes never overwrites a newer one
-        that was set in Edit configs."""
-        store = settings["timings"].setdefault("Female Raid", {})
+        """Save the chest spots of the raid these boxes were loaded for. Only a changed spot is
+        written, so an older value in these boxes never overwrites a newer one from Edit configs."""
+        if getattr(self, "_chest_loading", False):
+            return
+        sec = getattr(self, "_chest_section", "Female Raid")
+        store = settings["timings"].setdefault(sec, {})
+        shared = settings["timings"].setdefault(CHEST_COORD_SECTION, {})   # chest spots live here
         changed = False
         for key, (vx, vy) in self.v_chest.items():
-            spec = CONFIG_INDEX["Female Raid"][key]
+            spec = CONFIG_INDEX[CHEST_COORD_SECTION][key]
             valid, val = parse_spot_text(spec, [vx.get(), vy.get()])
-            if not valid or val == self._chest_saved[key]:
+            if not valid or val == self._chest_saved.get(key):
                 continue
             self._chest_saved[key] = val
             if val == spec[3]:
-                store.pop(key, None)
+                shared.pop(key, None)
             else:
-                store[key] = val
+                shared[key] = val
+            changed = True
+        if self.commit_aim():
             changed = True
         if not store:
-            settings["timings"].pop("Female Raid", None)
+            settings["timings"].pop(sec, None)
+        if not shared:
+            settings["timings"].pop(CHEST_COORD_SECTION, None)
         self.update_chest_warning()
         if not changed:
             return
         save_timings()
 
-    def open_asset_window(self):
+    def open_asset_window(self, tab=None):
+        """tab = "UI" / "Loot" / "Macros": open straight on that tab (the macro editor's Images button)."""
         win = getattr(self, "asset_win", None)
         try:
             if win is not None and win.winfo_exists():
                 win.deiconify()
                 win.lift()
                 win.focus_force()
+                if tab:
+                    win.set_tab(tab, force=True)
                 return
         except tk.TclError:
             pass
         self.asset_win = AssetOverrideWindow(self)
+        if tab:
+            self.asset_win.set_tab(tab, force=True)
 
-    def open_guide_window(self):
-        fam = self.v_family.get()
+    def open_guide_window(self, family=None):
+        fam = family if family is not None else self.v_family.get()
+        if is_custom(fam):              # the "guide" of your own macro is its script
+            self.open_macro_editor(fam)
+            return
         win = getattr(self, "guide_win", None)
         try:
             if win is not None and win.winfo_exists():
@@ -5926,11 +9811,75 @@ class SettingsWindow(tk.Toplevel):
             self.say(f"Failsafe click spot set to {x}, {y}", good=True)
         pick_screen_spot(self, "Click where the failsafe should click   (Esc to cancel)", picked)
 
+    def open_failsafe_config(self):
+        win = getattr(self, "fs_cfg_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.lift()
+                win.focus_force()
+                return
+        except tk.TclError:
+            pass
+        self.fs_cfg_win = FailsafeConfigWindow(self)
+
+    def fs_say(self, msg, error=False, good=False):
+        self.say(msg, error=error, good=good)
+        win = getattr(self, "fs_cfg_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.say(msg, error=error, good=good)
+        except tk.TclError:
+            pass
+
+    def set_fs_test_buttons(self, running):
+        btns = list(getattr(self, "fs_test_btns", []))
+        win = getattr(self, "fs_cfg_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                btns.append(win.test_btn)
+        except tk.TclError:
+            pass
+        for b in btns:
+            try:
+                b.configure(text="Stop test" if running else "Test")
+            except tk.TclError:
+                pass
+
+    def toggle_failsafe_test(self):
+        """Test the failsafe's look down + clicking part only (press again to stop it)."""
+        if failsafe_test_running():
+            failsafe_test_stop()
+            return
+        if worker is not None and worker.is_alive():
+            self.fs_say("Stop the macro first, then test the failsafe", error=True)
+            return
+        self.commit()
+        failsafe_test_start()
+        self.set_fs_test_buttons(True)
+        self.after(100, self.poll_failsafe_test)
+
+    def poll_failsafe_test(self):
+        try:
+            while True:
+                msg, kind = _fs_test["msgs"].get_nowait()
+                if kind == "done":
+                    self.set_fs_test_buttons(False)
+                    return
+                self.fs_say(msg, error=(kind == "error"), good=(kind == "good"))
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        if failsafe_test_running() or not _fs_test["msgs"].empty():
+            self.after(100, self.poll_failsafe_test)
+        else:
+            self.set_fs_test_buttons(False)
+
     def clear_failsafe_spot(self):
         self.v_fs_x.set("")
         self.v_fs_y.set("")
         self.commit()
-        self.say("Failsafe will click the default spot (X centre, 80% Y)", good=True)
+        self.say("Failsafe will click the default spot (X centre, 83% Y)", good=True)
 
     def on_move_shifted_pick(self, key):
         self.v_move_shifted.set(key)
@@ -5940,9 +9889,10 @@ class SettingsWindow(tk.Toplevel):
         self.v_family.set(key)
         self.commit()
         self.build_fs_slot()
+        self.update_edit_btn()
         win = getattr(self, "guide_win", None)      # an open Guide window follows the pick
         try:
-            if win is not None and win.winfo_exists():
+            if win is not None and win.winfo_exists() and not is_custom(key):
                 win.set_family(key)
         except tk.TclError:
             pass
@@ -5964,6 +9914,17 @@ class SettingsWindow(tk.Toplevel):
         self.check(c, "Compact mode", self.v_compact, self.on_compact_toggle)
         self.hint(c, "On: while the macro runs, the window is replaced by a small stats bar "
                      "over Roblox. Off: the main window stays open.")
+        c = self.card(page, "WINDOWS")
+        self.v_less_win = tk.BooleanVar(value=less_windows_on())
+        self.check(c, "Less windows", self.v_less_win, self.on_less_windows_toggle)
+        self.hint(c, "On (default): a window opened from Settings replaces it, with a Back button "
+                     "and a path like settings / reconnect / images. Off: every window opens on "
+                     "top of the previous one. Applies to windows opened from now on.")
+        c = self.card(page, "ANIMATIONS")
+        self.v_anim = tk.BooleanVar(value=bool(settings.get("animations", False)))
+        self.check(c, "GUI animations", self.v_anim, self.on_animations_toggle)
+        self.hint(c, "On: windows glide and fade in and out, tabs slide, and collapsing a window "
+                     "is animated. Off (default): everything appears instantly.")
         c = self.card(page, "MINI BAR POSITION",
                       "Where the small stats bar sits along the top of Roblox (when Compact mode is on).")
         items = [(o, o, MINI_POS_BADGES[o], None) for o in MINI_POS_OPTIONS]
@@ -5978,6 +9939,14 @@ class SettingsWindow(tk.Toplevel):
         save_stats()
         self.app.set_mini_paused(self.app.pill_key == "paused")   # move the bar right away
 
+    def on_less_windows_toggle(self):
+        settings["less_windows"] = bool(self.v_less_win.get())
+        save_stats()
+
+    def on_animations_toggle(self):
+        settings["animations"] = bool(self.v_anim.get())
+        save_stats()
+
     def on_compact_toggle(self):
         settings["compact_ui"] = bool(self.v_compact.get())
         save_stats()
@@ -5989,8 +9958,13 @@ class SettingsWindow(tk.Toplevel):
     def on_theme_pick(self, name):
         if name == settings["theme"]:
             return
-        self.app.set_theme(name)                           # main window rebuilds right now
-        self.after(10, lambda: self.retheme("themes"))     # then this window follows
+        apply_theme(name)                                  # every widget built from now on uses it
+        self.after_idle(self.theme_follow)                 # (not inside the card's own click)
+
+    def theme_follow(self):
+        """This window changes first - it is the one being looked at - then the main window."""
+        self.retheme("themes")
+        self.after_idle(self.app.finish_theme)
 
     # ----- saving -----
     def save_soon(self):
@@ -6023,8 +9997,8 @@ class SettingsWindow(tk.Toplevel):
         wh["channel_id"] = self.v_channel.get().strip()
         fam = self.v_family.get()
         old_fam = settings["family"]
-        settings["family"] = fam if fam in FAMILIES else DEFAULT_FAMILY
-        if (old_fam == "Female Raid") != (settings["family"] == "Female Raid"):
+        settings["family"] = fam if family_valid(fam) else DEFAULT_FAMILY
+        if family_is_raid(old_fam) != raid_counting():
             report_rebase()
             push_stats(save=False)      # mission <-> raid counters on the main window
         self.app.refresh_labels()
@@ -6047,6 +10021,7 @@ class SettingsWindow(tk.Toplevel):
             if not self.v_fs_x.get().strip() and not self.v_fs_y.get().strip():
                 fs["click_x"] = fs["click_y"] = None     # both empty = default spot
         fs["look_down"] = bool(self.v_fs_look.get())
+        fs["look_invert"] = bool(self.v_fs_look_invert.get()) if hasattr(self, "v_fs_look_invert") else False
         self.commit_chests()
         save_stats()
         bot_restart()                       # start / stop the Discord command listener if needed
@@ -6073,10 +10048,11 @@ class SettingsWindow(tk.Toplevel):
             self.say_job = self.after(5000, lambda: self.status.configure(text=""))
 
     def close(self):
+        failsafe_test_stop()
         self.cancel_capture()
         self.commit()
         self.app.settings_win = None
-        self.destroy()
+        fade_close(self)
 
 
 _spot_picker = {"win": None}   # the open picker overlay (only one at a time)
@@ -6144,6 +10120,1485 @@ def pick_screen_spot(owner, prompt, on_pick):
     pk.focus_force()
 
 
+class MacroEditorWindow(tk.Toplevel):
+    """The "+" window: write a macro as a pseudo-script (or record one), check it and save it as a
+    .ymir file in Documents/Ymir Macro/Custom-Macros."""
+    # the Syntax box: ("title", text) / ("row", usage, description) / ("code", lines) / ("note", text)
+    SYNTAX_DOC = (
+        ("title", "COMMANDS   (one per line, everything after a # is a comment)"),
+        ("row", "press KEY", "tap a key once"),
+        ("row", "doubletap KEY", "tap it twice (a dash)"),
+        ("row", "hold KEY SECONDS", "hold a key down for a while"),
+        ("row", "down KEY  /  up KEY", "press / release (don't forget the 'up')"),
+        ("row", "strafe left|right|KEY", "one strafe (the key tapped twice): left = Strafe A, right = Strafe D"),
+        ("row", "strafe left|right|KEY SECONDS [GAP]", "keep strafing that long (GAP = pause between strafes)"),
+        ("row", "strafefor SECONDS [left|right|KEY] [GAP]", "strafe like the built-in configs for that long "
+                                                               "(default left; gap: Edit configs > Shiki)"),
+        ("row", "spam KEY SECONDS [GAP]", "tap over and over (GAP = seconds between taps, default 0.1)"),
+        ("row", "lookdown [SECONDS] [PIXELS]", "force the camera down: ctrl, mouse dragged down, ctrl "
+                                               "(default 2 s, 15 px per step)"),
+        ("row", "dashfor SECONDS [KEY]", "dash like the built-in configs: Dash held and released over and over "
+                                         "(hold / gap: Edit configs > Movement)"),
+        ("row", "wait SECONDS", "pause   (wait 0.5-1.2 = a random pause)"),
+        ("row", "click [X Y] [right]", "click where the mouse is, or at a screen spot"),
+        ("row", "imgclick IMAGE [SECONDS] [right]",
+         "find the picture on screen and click it (SECONDS = keep looking that long, "
+         "not found = skipped)"),
+        ("row", "move X Y", "move the mouse to a screen spot"),
+        ("row", "moverel DX DY", "move the mouse by pixels (turns the camera)"),
+        ("row", "status TEXT", "show TEXT on the status card"),
+        ("row", "log TEXT", "write TEXT in the log"),
+        ("row", "name: / author: / description:",
+         "info about the macro (name and type come from the boxes at the top)"),
+        ("row", "type: mission", "every run counts as a mission (Missions, Completed / Failed, Discord)"),
+        ("row", "type: raid", "every run counts as a raid (Raids, Vessels, raid Completed / Failed)"),
+        ("title", "FUNCTIONS   (the () is optional)"),
+        ("row", "retry()", "wait for the retry button and retry, like every config (nothing below it runs)"),
+        ("row", "trackloot()", "look for the loot pictures now and add what is seen to the loot"),
+        ("row", "openchest()", "the raid's chests: wait for the finish button, open the chests, click "
+                               "finish (spots: Settings > Configs)"),
+        ("row", "addwin()  /  addlose()", "add one to Completed / Failed"),
+        ("row", "addmission()  /  addraid()", "add one to the Missions / Raids counter"),
+        ("title", "LOGIC"),
+        ("row", "if CONDITION", "run the lines below only when the condition is true"),
+        ("row", "else", "(optional) run the lines below when it is not"),
+        ("row", "end", "closes an if / repeat"),
+        ("row", "repeat [N] ... end", "run the lines inside N times (no N = until the mission ends)"),
+        ("row", "CONDITION", "find IMAGE   -   picture is on screen now"),
+        ("row", "", "not find IMAGE   -   it is not"),
+        ("row", "", "a and b   /   a or b   (and goes first)"),
+        ("title", "EXAMPLE"),
+        ("code", ("type: mission",
+                  "strafe left 2",
+                  "if find boss.png",
+                  "    spam ability3 3",
+                  "else",
+                  "    press ability2",
+                  "    wait 0.5-1.2",
+                  "end",
+                  "imgclick retry.png 5")),
+        ("note", "Indenting is optional: Tab adds 4 spaces, Enter keeps the indent, 'Tidy' fixes the "
+                 "whole script. The macro only reads the words."),
+        ("title", "PICTURES   (IMAGE = a file name like retry.png)"),
+        ("note", "Add them with the Images button (or drop the files into asset_override). Every "
+                 "picture a macro uses is listed in Settings > Fix image detection > Macros, so "
+                 "whoever gets your .ymir sees what it looks for. Send the picture files along with "
+                 "it - they go into their asset_override folder. A picture that is missing shows "
+                 "red in the editor."),
+        ("title", "KEYS"),
+        ("note", "KEY = ability2 ability3 ability4 ability5 dash strafe strafe_d grab\n"
+                 "(those follow Settings > Keybinds, so a shared macro uses the keys of whoever "
+                 "runs it) or any key: a  2  space  f1  shiftleft  ctrlleft  enter ...\n"
+                 "When the lines run out the macro waits for the retry button, like every other "
+                 "config."),
+    )
+    STARTER = (
+        "author: you\n"
+        "# A starter - change it, or press Record and play it once yourself.\n"
+        "press ability2\n"
+        "wait 1.5\n"
+        "spam dash 8 0.07\n"
+        "strafe left\n"
+        "press ability3\n"
+        "wait 3\n"
+        "spam ability4 3 0.1\n")
+
+    def __init__(self, settings_win, key=None):
+        super().__init__(settings_win)
+        prepare_window(self)
+        self.sw = settings_win
+        self.key = key                          # None = a new macro
+        self.orig_file = custom_filename(key) if key else None
+        self.say_job = None
+        self.rec = None
+        self.indicator = None
+        self.title("ymir - edit macro" if key else "ymir - new macro")
+        try:
+            self.iconbitmap(asset_path(ICON_FILE))
+        except (tk.TclError, OSError):
+            pass
+        self.configure(bg=App.BG)
+        self.transient(settings_win)
+        self.attributes("-topmost", True)
+        self.minsize(520, 460)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        # bottom bar first, so it always stays visible
+        bottom = tk.Frame(self, bg=App.BG)
+        bottom.pack(side="bottom", fill="x", padx=18, pady=(8, 14))
+        self.sw.flat_button(bottom, "Save", self.save).pack(side="right")
+        if key:
+            self.sw.flat_button(bottom, "Delete", self.delete).pack(side="right", padx=(0, 8))
+        self.sw.flat_button(bottom, "Open folder", self.open_folder).pack(side="left")
+        self.note = tk.Label(self, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
+                             anchor="w", justify="left", wraplength=480)
+        self.note.pack(side="bottom", fill="x", padx=18)
+
+        top = tk.Frame(self, bg=App.BG)
+        top.pack(side="top", fill="x", padx=18, pady=(16, 0))
+        top.columnconfigure(0, weight=1)
+        tk.Label(top, text="NAME", font=(App.FONT, 8, "bold"), fg=App.SUB, bg=App.BG,
+                 anchor="w").grid(row=0, column=0, sticky="w")
+        tk.Label(top, text="TYPE", font=(App.FONT, 8, "bold"), fg=App.SUB, bg=App.BG,
+                 anchor="w").grid(row=0, column=1, sticky="w", padx=(14, 0))
+        self.v_name = tk.StringVar()
+        tk.Entry(top, textvariable=self.v_name, font=(App.FONT, 10), bg=App.LOGBG, fg=App.TEXT,
+                 insertbackground=App.TEXT, relief="flat", highlightthickness=1,
+                 highlightbackground=App.BORDER, highlightcolor=App.ACCENT).grid(
+            row=1, column=0, sticky="ew", ipady=6, pady=(4, 0))
+        self.v_type = tk.StringVar(value=DEFAULT_MACRO_TYPE)
+        self.type_btns = {}
+        seg = tk.Frame(top, bg=App.BORDER, padx=1, pady=1)
+        seg.grid(row=1, column=1, sticky="ns", padx=(14, 0), pady=(4, 0))
+        for kind in MACRO_TYPES:
+            b = tk.Label(seg, text=kind.capitalize(), font=(App.FONT, 9, "bold"), padx=12,
+                         cursor="hand2", bg=App.CARD, fg=App.SUB)
+            b.pack(side="left", fill="y")
+            b.bind("<Button-1>", lambda _e, k=kind: self.set_type(k))
+            b.bind("<Enter>", lambda _e, k=kind: self.paint_type(hover=k))
+            b.bind("<Leave>", lambda _e: self.paint_type())
+            self.type_btns[kind] = b
+        self.paint_type()
+        self.type_hint = tk.Label(self, text="", font=(App.FONT, 8), fg=App.SUB, bg=App.BG,
+                                  anchor="w", justify="left")
+        self.type_hint.pack(side="top", fill="x", padx=18, pady=(4, 0))
+        self.paint_type()
+
+        bar = tk.Frame(self, bg=App.BG)
+        bar.pack(side="top", fill="x", padx=18, pady=(10, 0))
+        self.rec_btn = self.sw.flat_button(bar, "Record", self.start_record)
+        self.rec_btn.pack(side="left")
+        self.sw.flat_button(bar, "Pick click spot", self.pick_click).pack(side="left", padx=(8, 0))
+        self.sw.flat_button(bar, "Check", self.check).pack(side="left", padx=(8, 0))
+        self.sw.flat_button(bar, "Syntax", self.toggle_syntax).pack(side="left", padx=(8, 0))
+        self.sw.flat_button(bar, "Tidy", self.tidy).pack(side="left", padx=(8, 0))
+        self.sw.flat_button(bar, "Images", lambda: self.sw.open_asset_window("Macros")).pack(
+            side="left", padx=(8, 0))
+        self.v_binds = tk.BooleanVar(value=True)
+        switch_row(self, "Record keys as my keybind names (ability2, dash ...)", self.v_binds,
+                   lambda: None, App.BG, App.SUB, sub_font=(App.FONT, 9), pady=6).pack_configure(
+            padx=18, side="top")
+
+        self.syntax_wrap = tk.Frame(self, bg=App.BG)
+        self.doc_col = tkfont.Font(font=("Consolas", 9)).measure("0") * 36     # description column
+        self.syntax_box = tk.Text(self.syntax_wrap, height=16, font=("Consolas", 9), bg=App.CARD,
+                                  fg=App.TEXT, relief="flat", wrap="word", highlightthickness=1,
+                                  highlightbackground=App.BORDER, padx=8, pady=6,
+                                  tabs=(self.doc_col,), cursor="arrow")
+        doc_sb = ttk.Scrollbar(self.syntax_wrap, orient="vertical", command=self.syntax_box.yview)
+        self.syntax_box.configure(yscrollcommand=doc_sb.set)
+        doc_sb.pack(side="right", fill="y")
+        self.syntax_box.pack(side="left", fill="both", expand=True)
+        for tag, opts in self.HL_STYLES.items():
+            self.syntax_box.tag_configure(tag, **opts)
+        self.fill_syntax()
+        self.syntax_shown = False
+
+        wrap = tk.Frame(self, bg=App.BG)
+        wrap.pack(side="top", fill="both", expand=True, padx=18, pady=(4, 6))
+        self.text = tk.Text(wrap, font=("Consolas", 10), bg=App.LOGBG, fg=App.TEXT,
+                            insertbackground=App.TEXT, relief="flat", undo=True, wrap="none",
+                            highlightthickness=1, highlightbackground=App.BORDER,
+                            highlightcolor=App.ACCENT, padx=8, pady=6)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+        for tag, opts in self.HL_STYLES.items():
+            self.text.tag_configure(tag, **opts)
+        self.text.tag_configure("bad", background="#3b1219")
+        self.text.tag_raise("bad")                  # error lines stay visible under the colours
+        self.hl_job = None
+        self.text.bind("<KeyRelease>", self.on_key_release)
+        self.text.bind("<Return>", self.on_return)
+        self.text.bind("<Tab>", self.on_tab)
+        for seq in ("<Shift-Tab>", "<ISO_Left_Tab>"):
+            try:
+                self.text.bind(seq, self.on_shift_tab)
+            except tk.TclError:
+                pass
+        self.text.bind("<FocusIn>", self.hl_soon)     # (a picture may have been added meanwhile)
+        for seq in ("<<Paste>>", "<<Cut>>", "<<Undo>>", "<<Redo>>"):
+            self.text.bind(seq, self.hl_soon, add="+")
+
+        self.load()
+        self.highlight()
+        self.update_idletasks()
+        x, y = settings_win.winfo_x() + 30, settings_win.winfo_y() + 30
+        self.geometry(f"600x660+{x}+{y}")
+        style_title_bar(self, App.BG)
+        nav_attach(self, "edit macro", settings_win.app)
+        reveal_window(self)
+        self.lift()
+        self.focus_force()
+
+    # ----- the Type selector -----
+    HEAD_LINES = 2          # name: and type: are written on top of the file by Save / Check
+
+    def set_type(self, kind):
+        self.v_type.set(kind)
+        self.paint_type()
+        self.text.edit_modified(True)
+
+    def paint_type(self, hover=None):
+        cur = self.v_type.get()
+        for kind, b in self.type_btns.items():
+            on = kind == cur
+            b.configure(bg=App.ACCENT_BG if on else (App.FIELD_HOVER if kind == hover else App.CARD),
+                        fg=App.ACCENT_TEXT if on else App.SUB)
+        if hasattr(self, "type_hint"):
+            self.type_hint.configure(text=f"type: {cur}  -  {MACRO_TYPES.get(cur, '')}")
+
+    # ----- syntax highlighting -----
+    HL_STYLES = {
+        "hl_comment": {"foreground": "#6b7694"},
+        "hl_header": {"foreground": "#fbbf24"},
+        "hl_cmd": {"foreground": "#60a5fa"},
+        "hl_flow": {"foreground": "#c084fc"},
+        "hl_key": {"foreground": "#34d399"},
+        "hl_num": {"foreground": "#fb923c"},
+        "hl_text": {"foreground": "#a5b4cf"},
+        "hl_img": {"foreground": "#2dd4bf"},                  # a picture that exists
+        "hl_imgbad": {"foreground": "#f87171", "underline": True},   # a picture that is missing
+        "hl_arg": {"foreground": "#fda4af"},                  # KEY / SECONDS ... in the docs
+        "hl_desc": {"foreground": "#8b97b5"},                 # the docs' descriptions
+        "hl_title": {"foreground": "#e2e8f0", "font": ("Consolas", 9, "bold"), "spacing1": 8,
+                     "spacing3": 2},
+    }
+    HL_KEY_CMDS = ("press", "tap", "doubletap", "dtap", "down", "up", "hold", "spam")
+    HL_TEXT_CMDS = ("log", "status")
+    HL_FLOW = ("repeat", "end", "if", "else")
+    HL_COND = ("not", "and", "or")
+    HL_CMDS = (HL_KEY_CMDS + HL_TEXT_CMDS
+               + ("strafe", "strafefor", "dashfor", "lookdown", "wait", "sleep", "click", "imgclick", "move", "moverel", "find")
+               + MACRO_FUNCS)
+    HL_NUM_RE = re.compile(r"^-?\d+(\.\d+)?(-\d+(\.\d+)?)?$")
+
+    def hl_soon(self, _event=None):
+        """Colour the text a moment after the last change (one pass, however fast you type)."""
+        if self.hl_job:
+            self.after_cancel(self.hl_job)
+        self.hl_job = self.after(60, self.highlight)
+
+    def _img_tag(self, word, cache):
+        """hl_img when the picture exists, hl_imgbad when it doesn't (None: not a picture name)."""
+        name = normalize_image_name(word)
+        if name is None:
+            return None
+        if name not in cache:
+            cache[name] = image_exists(name)
+        return "hl_img" if cache[name] else "hl_imgbad"
+
+    def _hl_line(self, t, ln, line, cache):
+        """Colour one line of code (indentation is just spaces and is skipped)."""
+        cut = len(line)
+        m = re.search(r"(^|\s)(#|//)", line)        # a comment starts at # or // (after a space)
+        if m:
+            cut = m.start(2)
+            t.tag_add("hl_comment", f"{ln}.{cut}", f"{ln}.{len(line)}")
+        code = line[:cut]
+
+        def mark(tag, a, b):
+            t.tag_add(tag, f"{ln}.{a}", f"{ln}.{b}")
+
+        h = MACRO_HEADER_RE.match(code.strip())
+        if h:
+            a = code.index(h.group(1))
+            mark("hl_header", a, a + len(h.group(1)) + 1)       # "name:"
+            if h.group(1).lower() == "type":
+                v = code.index(h.group(2), a + len(h.group(1))) if h.group(2) else -1
+                if v >= 0:
+                    mark("hl_key" if normalize_macro_type(h.group(2)) else "hl_imgbad", v, v + len(h.group(2)))
+            return
+        tokens = list(re.finditer(r"\S+", code))
+        if not tokens:
+            return
+        first = tokens[0]
+        cmd = first.group().lower()
+        if cmd.endswith("()"):
+            cmd = cmd[:-2]                              # retry()  ->  retry
+        if cmd in self.HL_FLOW:
+            mark("hl_flow", first.start(), first.end())
+        elif cmd in self.HL_CMDS and cmd != "find":
+            mark("hl_cmd", first.start(), first.end())
+        else:
+            return                                      # unknown command: left plain (Check flags it)
+        if cmd in self.HL_TEXT_CMDS:
+            if len(tokens) > 1:
+                mark("hl_text", tokens[1].start(), len(code.rstrip()))
+            return
+        prev = ""
+        for i, tok in enumerate(tokens[1:]):
+            word = tok.group().lower()
+            if cmd == "if":
+                if word == "find":
+                    mark("hl_cmd", tok.start(), tok.end())
+                elif prev == "find":
+                    tag = self._img_tag(tok.group(), cache)
+                    if tag:
+                        mark(tag, tok.start(), tok.end())
+                elif word in self.HL_COND:
+                    mark("hl_flow", tok.start(), tok.end())
+            elif i == 0 and cmd == "imgclick":
+                tag = self._img_tag(tok.group(), cache)
+                if tag:
+                    mark(tag, tok.start(), tok.end())
+            elif i == 0 and cmd == "strafe":
+                if _strafe_key(word):
+                    mark("hl_key", tok.start(), tok.end())
+            elif i == 1 and cmd == "strafefor":
+                if _strafe_key(word):
+                    mark("hl_key", tok.start(), tok.end())
+            elif i == 0 and cmd in self.HL_KEY_CMDS:
+                if resolve_macro_key(word):
+                    mark("hl_key", tok.start(), tok.end())
+            elif word in ("left", "right") and cmd in ("click", "imgclick"):
+                mark("hl_key", tok.start(), tok.end())
+            elif self.HL_NUM_RE.match(word):
+                mark("hl_num", tok.start(), tok.end())
+            prev = word
+
+    def highlight(self):
+        self.hl_job = None
+        t = self.text
+        for tag in self.HL_STYLES:
+            t.tag_remove(tag, "1.0", "end")
+        cache = {}
+        for ln, line in enumerate(t.get("1.0", "end-1c").split("\n"), 1):
+            self._hl_line(t, ln, line, cache)
+
+    # ----- the Syntax box (highlighted like the editor) -----
+    def fill_syntax(self):
+        box = self.syntax_box
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        box.tag_configure("doc_row", lmargin1=0, lmargin2=self.doc_col)
+        cache = {}
+        first = True
+        for item in self.SYNTAX_DOC:
+            kind = item[0]
+            if kind == "title":
+                box.insert("end", ("" if first else "\n") + item[1] + "\n", "hl_title")
+            elif kind == "row":
+                start = box.index("end-1c")
+                self._doc_usage(box, item[1])
+                box.insert("end", "\t" + item[2] + "\n", "hl_desc")
+                box.tag_add("doc_row", start, "end-1c")
+            elif kind == "code":
+                for line in item[1]:
+                    ln = int(box.index("end-1c").split(".")[0])
+                    box.insert("end", line + "\n")
+                    self._hl_line(box, ln, line, cache)
+            else:
+                box.insert("end", item[1] + "\n", "hl_desc")
+            first = False
+        box.configure(state="disabled")
+
+    def _doc_usage(self, box, usage):
+        """A usage line like 'spam KEY SECONDS [GAP]': the command coloured, the placeholders too."""
+        for m in re.finditer(r"\S+|\s+", usage):
+            w = m.group()
+            core, low = w.strip("[]"), w.strip("[]").lower()
+            if w.isspace() or not core:
+                tag = None
+            elif core.endswith(":") and MACRO_HEADER_RE.match(core + " x"):
+                tag = "hl_header"
+            elif low in self.HL_FLOW or low in self.HL_COND:
+                tag = "hl_flow"
+            elif low in self.HL_CMDS:
+                tag = "hl_cmd"
+            elif low in ("left", "right"):
+                tag = "hl_key"
+            elif core.isalpha() and core.isupper():
+                tag = "hl_arg"
+            else:
+                tag = None
+            box.insert("end", w, tag) if tag else box.insert("end", w)
+
+    # ----- indentation (optional) -----
+    @staticmethod
+    def _first_word(line):
+        words = _strip_macro_comment(line).lower().split()
+        return words[0] if words else ""
+
+    def on_return(self, _event=None):
+        """Enter keeps the indentation of the line above (one level deeper after if / else / repeat)."""
+        t = self.text
+        before = t.get("insert linestart", "insert")
+        indent = re.match(r"[ \t]*", before).group()
+        if self._first_word(before) in ("if", "else", "repeat"):
+            indent += MACRO_INDENT
+        t.insert("insert", "\n" + indent)
+        t.see("insert")
+        self.hl_soon()
+        return "break"
+
+    def on_tab(self, _event=None):
+        self.text.insert("insert", MACRO_INDENT)
+        self.hl_soon()
+        return "break"
+
+    def on_shift_tab(self, _event=None):
+        t = self.text
+        ln = t.index("insert").split(".")[0]
+        line = t.get(f"{ln}.0", f"{ln}.end")
+        cut = len(line) - len(line.lstrip(" "))
+        cut = min(cut, len(MACRO_INDENT))
+        if cut:
+            t.delete(f"{ln}.0", f"{ln}.{cut}")
+        self.hl_soon()
+        return "break"
+
+    def on_key_release(self, event=None):
+        """Typing 'end' / 'else' at the start of an indented line pulls it back one level."""
+        t = self.text
+        if event is not None and event.keysym in ("d", "D", "e", "E"):
+            ln = t.index("insert").split(".")[0]
+            line = t.get(f"{ln}.0", f"{ln}.end")
+            if (line.strip().lower() in ("end", "else") and line.startswith(MACRO_INDENT)
+                    and t.compare("insert", "==", f"{ln}.end")):
+                t.delete(f"{ln}.0", f"{ln}.{len(MACRO_INDENT)}")
+        self.hl_soon()
+
+    def tidy(self):
+        """Indent the whole script by its if / else / repeat blocks."""
+        t = self.text
+        pos = t.index("insert")
+        level, out = 0, []
+        for raw in t.get("1.0", "end-1c").split("\n"):
+            word = self._first_word(raw)
+            if word in ("end", "else"):
+                level = max(0, level - 1)
+            out.append(MACRO_INDENT * level + raw.strip() if raw.strip() else "")
+            if word in ("if", "else", "repeat"):
+                level += 1
+        new = "\n".join(out)
+        if new != t.get("1.0", "end-1c"):
+            t.edit_separator()
+            t.delete("1.0", "end")
+            t.insert("1.0", new)
+            t.edit_separator()
+        try:
+            t.mark_set("insert", pos)
+        except tk.TclError:
+            pass
+        self.highlight()
+        self.say("Indentation fixed.", good=True)
+
+    # ----- file -----
+    def load(self):
+        body = self.STARTER
+        if self.key:
+            try:
+                with open(custom_path(self.key), "r", encoding="utf-8-sig") as fh:
+                    raw = fh.read()
+            except (OSError, UnicodeDecodeError) as e:
+                raw = ""
+                self.say(f"Could not read the file: {e}", error=True)
+            meta, _prog, _err = parse_macro(raw)
+            self.v_name.set(meta.get("name") or os.path.splitext(self.orig_file)[0])
+            self.v_type.set(normalize_macro_type(meta.get("type")) or DEFAULT_MACRO_TYPE)
+            self.paint_type()
+            kept, dropped, dropped_t = [], False, False
+            for line in raw.splitlines():
+                m = MACRO_HEADER_RE.match(line.strip())
+                if m and m.group(1).lower() == "name" and not dropped:
+                    dropped = True          # the Name box owns this line
+                    continue
+                if m and m.group(1).lower() == "type" and not dropped_t:
+                    dropped_t = True        # ... and the Type selector this one
+                    continue
+                kept.append(line)
+            body = "\n".join(kept).strip("\n") + "\n"
+        self.text.insert("1.0", body)
+        self.text.edit_reset()
+        self.text.edit_modified(False)
+
+    def build_text(self):
+        name = self.v_name.get().strip()
+        lines = []
+        for line in self.text.get("1.0", "end-1c").splitlines():
+            m = MACRO_HEADER_RE.match(line.strip())
+            if m and m.group(1).lower() in ("name", "type"):
+                continue                    # only the Name box / Type selector set these
+            lines.append(line)
+        return name, f"name: {name}\ntype: {self.v_type.get()}\n" + "\n".join(lines).rstrip() + "\n"
+
+    def save(self):
+        name, text = self.build_text()
+        if not name:
+            self.say("Give the macro a name first.", error=True)
+            return
+        _meta, _prog, errors = parse_macro(text)
+        if errors:
+            self.show_errors(errors)
+            return
+        fname = safe_macro_filename(name)
+        path = os.path.join(custom_dir(), fname)
+        if os.path.exists(path) and fname != self.orig_file:
+            if not messagebox.askyesno("ymir", f"{fname} already exists. Replace it?", parent=self):
+                return
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, path)           # never leaves a half-written file behind
+            if self.orig_file and self.orig_file != fname:      # renamed: remove the old file
+                old = os.path.join(custom_dir(), os.path.basename(self.orig_file))
+                if os.path.isfile(old):
+                    os.remove(old)
+        except OSError as e:
+            self.say(f"Could not save: {e}", error=True)
+            return
+        self.text.edit_modified(False)
+        self.sw.macro_saved(CUSTOM_PREFIX + fname)
+        self.sw.say(f"Saved {fname} - it is the picked config now", good=True)
+        self.destroy()
+
+    def delete(self):
+        name = self.v_name.get().strip() or self.orig_file
+        if not messagebox.askyesno("ymir", f"Delete '{name}'?\nThe .ymir file is removed for good.",
+                                   parent=self):
+            return
+        try:
+            os.remove(custom_path(self.key))
+        except OSError as e:
+            self.say(f"Could not delete: {e}", error=True)
+            return
+        self.sw.macro_deleted(self.key)
+        self.sw.say(f"Deleted {name}", good=True)
+        self.destroy()
+
+    def open_folder(self):
+        folder = custom_dir()
+        try:
+            if IS_WIN:
+                os.startfile(folder)    # noqa
+            else:
+                subprocess.Popen(["open" if IS_MAC else "xdg-open", folder])
+        except Exception:  # noqa: BLE001
+            self.say(folder)
+
+    def close(self):
+        if self.rec is not None:
+            return                          # recording: finish that first (the stop key)
+        if self.text.edit_modified() and not messagebox.askyesno(
+                "ymir", "Close without saving your changes?", parent=self):
+            return
+        fade_close(self)
+
+    # ----- checking -----
+    def show_errors(self, errors):
+        self.text.tag_remove("bad", "1.0", "end")
+        # line numbers of the file = line numbers here + HEAD_LINES (name: / type: are added on top)
+        for no, _msg in errors:
+            ln = no - self.HEAD_LINES
+            if ln >= 1:
+                self.text.tag_add("bad", f"{ln}.0", f"{ln}.end+1c")
+        no, msg = errors[0]
+        more = f"  (+{len(errors) - 1} more)" if len(errors) > 1 else ""
+        self.say(f"Line {max(1, no - self.HEAD_LINES)}: {msg}{more}", error=True)
+        self.text.see(f"{max(1, no - self.HEAD_LINES)}.0")
+
+    def check(self):
+        self.text.tag_remove("bad", "1.0", "end")
+        _name, text = self.build_text()
+        _meta, prog, errors = parse_macro(text)
+        if errors:
+            self.show_errors(errors)
+        else:
+            msg = f"Looks good - {count_macro_nodes(prog)} command(s)."
+            missing = [n for n in macro_node_images(prog) if not image_exists(n)]
+            if missing:
+                self.say(f"{msg} Missing picture(s): {', '.join(missing)} - add them with the "
+                         "Images button.", warn=True)
+            else:
+                self.say(msg, good=True)
+
+    def toggle_syntax(self):
+        if self.syntax_shown:
+            self.syntax_wrap.pack_forget()
+        else:
+            self.syntax_wrap.pack(side="top", fill="x", padx=18, pady=(6, 0), before=self.text.master)
+        self.syntax_shown = not self.syntax_shown
+
+    # ----- helpers for the text box -----
+    def insert_lines(self, lines):
+        if self.text.index("insert").split(".")[1] != "0":
+            self.text.insert("insert", "\n")
+        self.text.insert("insert", "\n".join(lines) + "\n")
+        self.text.see("insert")
+        self.highlight()
+
+    def pick_click(self):
+        def picked(x, y):
+            self.insert_lines([f"click {x} {y}"])
+            self.say(f"Added: click {x} {y}", good=True)
+            self.deiconify()
+            self.lift()
+        pick_screen_spot(self, "Click the spot the macro should click   (Esc to cancel)", picked)
+
+    # ----- recording -----
+    def start_record(self):
+        if running():
+            self.say("Stop the macro before recording.", error=True)
+            return
+        if self.rec is not None:
+            return
+        self.rec = MacroRecorder(use_binds=bool(self.v_binds.get()))
+        try:
+            self.rec.start()
+        except Exception as e:  # noqa: BLE001
+            self.rec = None
+            self.say(f"Could not start recording: {type(e).__name__}: {e}", error=True)
+            return
+        self.withdraw()
+        self._sw_was_shown = self.sw.state() != "withdrawn"
+        self.sw.withdraw()                      # nothing of ymir in the way of the game
+        ind = tk.Toplevel(self.sw.app.root)
+        self.indicator = ind
+        ind.overrideredirect(True)
+        ind.attributes("-topmost", True)
+        ind.configure(bg="#111111", highlightthickness=1, highlightbackground="#ef4444")
+        self.ind_label = tk.Label(ind, text="", font=(App.FONT, 11, "bold"), fg="#ffffff",
+                                  bg="#111111", padx=14, pady=8)
+        self.ind_label.pack(side="left")
+        stop = tk.Label(ind, text="Stop", font=(App.FONT, 10, "bold"), fg="#ffffff", bg="#ef4444",
+                        padx=12, pady=8, cursor="hand2")
+        stop.pack(side="left")
+        stop.bind("<Button-1>", lambda _e: setattr(self.rec, "stop_requested", True))
+        self.ind_label.configure(text="Recording starts in 3 ... switch to the game")
+        ind.update_idletasks()
+        ml, mt, mw, _mh = macro_monitor_rect(self)
+        w, h = ind.winfo_reqwidth() + 60, ind.winfo_reqheight()
+        x, y = ml + (mw - w) // 2, mt + 8
+        ind.geometry(f"{w}x{h}{x:+d}{y:+d}")
+        self.rec.ignore = (x, y, x + w, y + h)
+        self.countdown(3)
+
+    def countdown(self, n):
+        if self.rec is None:
+            return
+        if n > 0:
+            self.ind_label.configure(text=f"Recording starts in {n} ... switch to the game")
+            self.after(1000, lambda: self.countdown(n - 1))
+            return
+        self.ind_label.configure(text=f"\u25cf REC   press {QUIT_KEY.upper()} to stop")
+        self.rec.begin()
+        self.poll_record()
+
+    def poll_record(self):
+        if self.rec is None:
+            return
+        if self.rec.stop_requested:
+            self.finish_record()
+            return
+        self.after(80, self.poll_record)
+
+    def finish_record(self):
+        rec, self.rec = self.rec, None
+        try:
+            lines = rec.to_lines()
+        finally:
+            rec.stop()                          # also binds F8 / F6 / F7 again
+        if self.indicator is not None:
+            self.indicator.destroy()
+            self.indicator = None
+        if getattr(self, "_sw_was_shown", True):
+            self.sw.deiconify()                 # (with Less windows it stays hidden under the editor)
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+        self.sw.app.keep_settings_on_top()
+        if not lines:
+            self.say("Nothing was recorded - press some keys while it counts as recording.",
+                     error=True)
+            return
+        self.insert_lines(["# recorded " + time.strftime("%Y-%m-%d %H:%M")] + lines)
+        extra = ""
+        if rec.skipped:
+            extra += f" Skipped keys the macro can't press: {', '.join(sorted(rec.skipped))}."
+        if not rec.mouse_ok:
+            extra += " Mouse clicks can't be recorded on this system."
+        self.say(f"Recorded {len(lines)} line(s). Mouse movement is not recorded - "
+                 f"use moverel for camera turns.{extra}", good=True)
+
+    def say(self, msg, error=False, good=False, warn=False):
+        self.note.configure(text=msg, fg="#f87171" if error else "#34d399" if good
+                            else "#fbbf24" if warn else App.SUB)
+        if self.say_job:
+            self.after_cancel(self.say_job)
+            self.say_job = None
+        if msg and not error:
+            self.say_job = self.after(8000 if not warn else 14000,
+                                      lambda: self.note.configure(text=""))
+
+
+class FailsafeConfigWindow(tk.Toplevel):
+    """Failsafe > Configure: the look down switch and its time / pixels / step delay, plus a Test
+    button (look down + clicking only). Every change is saved right away."""
+    FIELDS = (
+        ("look_time", "Time", "sec", "How long the mouse is moved down."),
+        ("look_pixels", "Pixels per step", "px", "How far the mouse moves down in one step "
+                                                 "(relative movement, works in a locked mouse)."),
+        ("look_step", "Step delay", "sec", "Pause between two steps."),
+    )
+
+    def __init__(self, sw):
+        super().__init__(sw)
+        prepare_window(self)
+        self.sw = sw
+        self.save_job = None
+        self.say_job = None
+        self.vars = {}
+        self.title("ymir - failsafe look down")
+        try:
+            self.iconbitmap(asset_path(ICON_FILE))
+        except (tk.TclError, OSError):
+            pass
+        self.configure(bg=App.BG)
+        self.transient(sw)
+        self.attributes("-topmost", True)
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        card = tk.Frame(self, bg=App.CARD, highlightthickness=1, highlightbackground=App.BORDER)
+        card.pack(fill="both", expand=True, padx=18, pady=(16, 8))
+        f = tk.Frame(card, bg=App.CARD)
+        f.pack(fill="both", expand=True, padx=16, pady=14)
+        tk.Label(f, text="LOOK DOWN", font=(App.FONT, 8, "bold"), fg=App.SUB, bg=App.CARD,
+                 anchor="w").pack(fill="x")
+
+        row = tk.Frame(f, bg=App.CARD)
+        row.pack(fill="x", pady=(10, 2))
+        sw_btn = ToggleSwitch(row, sw.v_fs_look, sw.commit, parent_bg=App.CARD)
+        sw_btn.pack(side="right")
+        lbl = tk.Label(row, text="Look down before clicking", font=(App.FONT, 10), fg=App.TEXT,
+                       bg=App.CARD, anchor="w", cursor="hand2")
+        lbl.pack(side="left")
+        lbl.bind("<Button-1>", sw_btn.flip)
+        self.hint(f, "Press ctrl, move the mouse down, press ctrl again - before the failsafe "
+                     "clicks. Some setups look up instead, so leave it off if that happens to you.")
+
+        row = tk.Frame(f, bg=App.CARD)
+        row.pack(fill="x", pady=(12, 2))
+        sw_btn = ToggleSwitch(row, sw.v_fs_shiftlock, sw.commit, parent_bg=App.CARD)
+        sw_btn.pack(side="right")
+        lbl = tk.Label(row, text="Shift lock", font=(App.FONT, 10), fg=App.TEXT,
+                       bg=App.CARD, anchor="w", cursor="hand2")
+        lbl.pack(side="left")
+        lbl.bind("<Button-1>", sw_btn.flip)
+        self.hint(f, "On: the failsafe looks down then waits before clicking. Off: the failsafe "
+                     "clicks straight away without looking down.")
+
+        fs = settings["failsafe"]
+        for key, label, unit, hint in self.FIELDS:
+            row = tk.Frame(f, bg=App.CARD)
+            row.pack(fill="x", pady=(12, 0))
+            tk.Label(row, text=label, font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
+                     width=14, anchor="w").pack(side="left")
+            var = tk.StringVar(value=f"{fs[key]:g}")
+            var.trace_add("write", lambda *_: self.save_soon())
+            self.vars[key] = var
+            e = tk.Entry(row, textvariable=var, width=8, font=(App.FONT, 10), justify="center",
+                         bg=App.LOGBG, fg=App.TEXT, insertbackground=App.TEXT, relief="flat",
+                         highlightthickness=1, highlightbackground=App.BORDER,
+                         highlightcolor=App.ACCENT)
+            e.pack(side="left", ipady=3)
+            e.bind("<FocusOut>", lambda _e: self.commit())
+            tk.Label(row, text=unit, font=(App.FONT, 9), fg=App.SUB,
+                     bg=App.CARD).pack(side="left", padx=(6, 0))
+            self.hint(f, hint)
+        self.total = tk.Label(f, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.CARD, anchor="w")
+        self.total.pack(fill="x", pady=(12, 0))
+
+        btns = tk.Frame(f, bg=App.CARD)
+        btns.pack(fill="x", pady=(14, 0))
+        self.test_btn = sw.flat_button(btns, "Stop test" if failsafe_test_running() else "Test",
+                                       sw.toggle_failsafe_test)
+        self.test_btn.pack(side="left")
+        sw.flat_button(btns, "Reset", self.reset).pack(side="left", padx=(8, 0))
+        self.hint(f, "Test runs only the look down + clicking part (5 clicks at the failsafe spot), "
+                     "3s after you press it - click into Roblox first. Press it again to stop.")
+
+        self.note = tk.Label(self, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
+                             anchor="w", justify="left", wraplength=400)
+        self.note.pack(fill="x", padx=20, pady=(0, 12))
+
+        self.update_total()
+        self.update_idletasks()
+        self.geometry(f"+{sw.winfo_x() + 30}+{sw.winfo_y() + 30}")
+        style_title_bar(self, App.BG)
+        nav_attach(self, "look down", sw.app)
+        reveal_window(self)
+        self.lift()
+        self.focus_force()
+
+    def hint(self, parent, text):
+        lbl = tk.Label(parent, text=text, font=(App.FONT, 8), fg=App.SUB, bg=App.CARD,
+                       anchor="w", justify="left", wraplength=400)
+        lbl.pack(fill="x", pady=(4, 0))
+        return lbl
+
+    def say(self, msg, error=False, good=False):
+        self.note.configure(text=msg, fg="#f87171" if error else "#34d399" if good else App.SUB)
+        if self.say_job:
+            self.after_cancel(self.say_job)
+            self.say_job = None
+        if msg and not error:
+            self.say_job = self.after(6000, lambda: self.note.configure(text=""))
+
+    def update_total(self):
+        fs = settings["failsafe"]
+        steps = max(1, int(fs["look_time"] / fs["look_step"]))
+        self.total.configure(text=f"About {steps} steps x {fs['look_pixels']}px = "
+                                  f"{steps * fs['look_pixels']}px of mouse movement in total")
+
+    def save_soon(self):
+        if self.save_job:
+            self.after_cancel(self.save_job)
+        self.save_job = self.after(500, self.commit)
+
+    def commit(self):
+        if self.save_job:
+            try:
+                self.after_cancel(self.save_job)
+            except tk.TclError:
+                pass
+            self.save_job = None
+        fs = settings["failsafe"]
+        fs["look_down"] = bool(self.sw.v_fs_look.get())
+        fs["shiftlock"] = bool(self.sw.v_fs_shiftlock.get())
+        for key, var in self.vars.items():
+            lo, hi = FAILSAFE_LOOK_LIMITS[key]
+            try:
+                v = float(var.get().replace(",", "."))
+            except ValueError:
+                continue                        # being typed / empty: keep the old value
+            v = min(hi, max(lo, v))
+            fs[key] = int(round(v)) if key == "look_pixels" else v
+        save_stats()
+        self.update_total()
+
+    def reset(self):
+        fs = settings["failsafe"]
+        defaults = {"look_time": LOOK_DOWN_TIME, "look_pixels": LOOK_DOWN_PIXELS,
+                    "look_step": LOOK_DOWN_STEP}
+        for key, val in defaults.items():
+            fs[key] = val
+            self.vars[key].set(f"{val:g}")
+        self.commit()
+        self.say("Look down settings reset to the defaults", good=True)
+
+    def close(self):
+        self.commit()
+        self.destroy()
+
+
+class ReconnectConfigWindow(tk.Toplevel):
+    """Recovery > Reconnect > Configure. The Reconnect switch is off by default and can only be
+    turned on once every setting below it is filled in (reconnect_missing())."""
+    THUMB_W, THUMB_H = 200, 70
+    SMALL_W, SMALL_H = 110, 36          # the Select / Play thumbnails
+
+    def __init__(self, sw):
+        super().__init__(sw)
+        prepare_window(self)
+        self.sw = sw
+        self.say_job = None
+        self.save_job = None
+        self.spot_vars = {}                 # key -> (X var, Y var)
+        for key, _name in RECONNECT_SPOTS:
+            cur = settings["reconnect"]["spots"].get(key)
+            vx = tk.StringVar(value="" if cur is None else str(cur[0]))
+            vy = tk.StringVar(value="" if cur is None else str(cur[1]))
+            for v in (vx, vy):
+                v.trace_add("write", lambda *_: self.save_soon())
+            self.spot_vars[key] = (vx, vy)
+        self.title("ymir - reconnect")
+        try:
+            self.iconbitmap(asset_path(ICON_FILE))
+        except (tk.TclError, OSError):
+            pass
+        self.configure(bg=App.BG)
+        self.transient(sw)
+        self.attributes("-topmost", True)
+        self.resizable(False, True)          # taller / shorter by dragging; the content scrolls
+        self.minsize(300, 260)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        # everything scrolls (mouse wheel or the bar) when the window is shorter than its content
+        holder = tk.Frame(self, bg=App.BG)
+        self.canvas = tk.Canvas(holder, bg=App.BG, highlightthickness=0, bd=0)
+        self.scroll = ttk.Scrollbar(holder, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scroll.set)
+        self.scroll.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=App.BG)
+        self.inner_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>",
+                        lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>",
+                         lambda e: self.canvas.itemconfigure(self.inner_id, width=e.width))
+        self.bind("<MouseWheel>", self._wheel)
+
+        card = tk.Frame(self.inner, bg=App.CARD, highlightthickness=1, highlightbackground=App.BORDER)
+        card.pack(fill="both", expand=True, padx=(0, 6))
+        f = tk.Frame(card, bg=App.CARD)
+        f.pack(fill="both", expand=True, padx=16, pady=14)
+
+        # the switch
+        self.v_on = tk.BooleanVar(value=bool(settings["reconnect"]["enabled"]))
+        row = tk.Frame(f, bg=App.CARD)
+        row.pack(fill="x")
+        self.toggle = ToggleSwitch(row, self.v_on, self.on_toggle, parent_bg=App.CARD)
+        self.toggle.pack(side="right")
+        lbl = tk.Label(row, text="Reconnect", font=(App.FONT, 11, "bold"), fg=App.TEXT,
+                       bg=App.CARD, anchor="w", cursor="hand2")
+        lbl.pack(side="left")
+        lbl.bind("<Button-1>", self.toggle.flip)
+        self.req = tk.Label(f, text="", font=(App.FONT, 8), anchor="w", justify="left",
+                            bg=App.CARD, wraplength=400)
+        self.req.pack(fill="x", pady=(4, 0))
+
+        tk.Label(f, text=f"When the Disconnect Image shows, the failsafe has been rescuing for "
+                         f"{RECONNECT_RESCUE_LIMIT / 60:g} minutes or !reconnect is sent, Roblox is "
+                         f"closed and game {ROBLOX_GAME_ID} is launched again.",
+                 font=(App.FONT, 8), fg=App.SUB,
+                 bg=App.CARD, anchor="w", justify="left", wraplength=400).pack(fill="x", pady=(4, 0))
+
+        tk.Frame(f, height=1, bg=App.BORDER).pack(fill="x", pady=(12, 10))
+
+        # setting 1: the Images (the Disconnect Image + the two that gate the clicks)
+        tk.Label(f, text="Images", font=(App.FONT, 10, "bold"), fg=App.TEXT, bg=App.CARD,
+                 anchor="w").pack(fill="x")
+        tk.Label(f, text=f'A screenshot of just that text or button. Disconnect: the message Roblox '
+                         f'shows when you are disconnected (the macro watches for it). Select: the '
+                         f'first click happens {RECONNECT_FIRST_DELAY:g}s after it shows. Play: '
+                         f'Click play (lobby) waits until it shows. Same for both tabs.',
+                 font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, anchor="w", justify="left",
+                 wraplength=400).pack(fill="x", pady=(2, 0))
+        self.img_lbls = {}
+        self.img_thumbs = {}
+        for kind in RECONNECT_ALL_IMAGES:
+            self._image_row(f, kind)
+
+        tk.Frame(f, height=1, bg=App.BORDER).pack(fill="x", pady=(14, 10))
+
+        # setting: the delay between the clicks
+        tk.Label(f, text="Click delay", font=(App.FONT, 10, "bold"), fg=App.TEXT, bg=App.CARD,
+                 anchor="w").pack(fill="x")
+        tk.Label(f, text=f"Seconds the macro waits before each click after the first one "
+                         f"(default {RECONNECT_CLICK_DELAY:g}s), except Play after Create. The first click happens "
+                         f"{RECONNECT_FIRST_DELAY:g}s after \"Select\" shows.",
+                 font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, anchor="w", justify="left",
+                 wraplength=400).pack(fill="x", pady=(2, 0))
+        drow = tk.Frame(f, bg=App.CARD)
+        drow.pack(fill="x", pady=(8, 0))
+        tk.Label(drow, text="Delay between clicks", font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
+                 width=17, anchor="w").pack(side="left")
+        self.delay_var = tk.StringVar(value=f"{reconnect_click_delay():g}")
+        self.delay_var.trace_add("write", lambda *_: self.save_soon())
+        de = tk.Entry(drow, textvariable=self.delay_var, width=6, font=(App.FONT, 10),
+                      justify="center", bg=App.LOGBG, fg=App.TEXT, insertbackground=App.TEXT,
+                      relief="flat", highlightthickness=1, highlightbackground=App.BORDER,
+                      highlightcolor=App.ACCENT)
+        de.pack(side="left", ipady=3, padx=(0, 6))
+        de.bind("<FocusOut>", lambda _e: self.commit_spots())
+        tk.Label(drow, text="sec", font=(App.FONT, 9), fg=App.SUB, bg=App.CARD).pack(side="left")
+        prow = tk.Frame(f, bg=App.CARD)
+        prow.pack(fill="x", pady=(6, 0))
+        tk.Label(prow, text="Create > Play delay", font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
+                 width=17, anchor="w").pack(side="left")
+        self.play_var = tk.StringVar(value=f"{reconnect_play_delay():g}")
+        self.play_var.trace_add("write", lambda *_: self.save_soon())
+        pe = tk.Entry(prow, textvariable=self.play_var, width=6, font=(App.FONT, 10),
+                      justify="center", bg=App.LOGBG, fg=App.TEXT, insertbackground=App.TEXT,
+                      relief="flat", highlightthickness=1, highlightbackground=App.BORDER,
+                      highlightcolor=App.ACCENT)
+        pe.pack(side="left", ipady=3, padx=(0, 6))
+        pe.bind("<FocusOut>", lambda _e: self.commit_spots())
+        tk.Label(prow, text="sec", font=(App.FONT, 9), fg=App.SUB, bg=App.CARD).pack(side="left")
+        tk.Label(f, text=f"The wait before the Play click that follows Create (default "
+                         f"{RECONNECT_PLAY_DELAY:g}s).", font=(App.FONT, 8), fg=App.SUB, bg=App.CARD,
+                 anchor="w", justify="left", wraplength=400).pack(fill="x", pady=(4, 0))
+
+        tk.Frame(f, height=1, bg=App.BORDER).pack(fill="x", pady=(14, 10))
+
+        # settings 2-11: the coordinates, in three sub tabs
+        tk.Label(f, text="Coordinates", font=(App.FONT, 10, "bold"), fg=App.TEXT, bg=App.CARD,
+                 anchor="w").pack(fill="x")
+        tk.Label(f, text=f"Press Pick, then click on that spot on your screen. After a rejoin the "
+                         f"macro clicks them one by one, top to bottom: the first {RECONNECT_FIRST_DELAY:g}s "
+                         f"after \"Select\" shows, the rest one Click delay apart. "
+                         f"The first 4 are the same in both tabs. Every coordinate of the tab "
+                         f"your macro uses (Missions or Female Raid) has to be filled in before "
+                         f"Reconnect can be turned on.",
+                 font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, anchor="w", justify="left",
+                 wraplength=400).pack(fill="x", pady=(2, 8))
+        self.sub = reconnect_macro_tab()     # opens on the tab the selected macro uses
+        tabs = tk.Frame(f, bg=App.CARD)
+        tabs.pack(fill="x")
+        self.sub_btns = {}
+        for tab in RECONNECT_TABS:
+            lb = tk.Label(tabs, text=tab, font=(App.FONT, 10, "bold"), padx=16, pady=5,
+                          cursor="hand2")
+            lb.pack(side="left", padx=(0, 6))
+            lb.bind("<Button-1>", lambda _e, n=tab: self.show_sub(n))
+            self.sub_btns[tab] = lb
+        self.sub_note = tk.Label(f, text="", font=(App.FONT, 8), fg=App.SUB, bg=App.CARD,
+                                 anchor="w", justify="left", wraplength=400)
+        self.sub_note.pack(fill="x", pady=(8, 0))
+        self.sub_host = tk.Frame(f, bg=App.CARD)
+        self.sub_host.pack(fill="x")
+        self.sub_frames = {}
+        for tab in RECONNECT_TABS:
+            fr = tk.Frame(self.sub_host, bg=App.CARD)
+            for key, name in RECONNECT_TAB_SPOTS[tab]:
+                self._spot_row(fr, key, name)
+            self.sub_frames[tab] = fr
+
+        tk.Frame(f, height=1, bg=App.BORDER).pack(fill="x", pady=(14, 10))
+
+        # join VIP server (off by default)
+        vip = reconnect_vip_settings()
+        vrow = tk.Frame(f, bg=App.CARD)
+        vrow.pack(fill="x")
+        self.vip_on = tk.BooleanVar(value=vip["enabled"])
+        ToggleSwitch(vrow, self.vip_on, self.on_vip_toggle, parent_bg=App.CARD).pack(side="right")
+        vlbl = tk.Label(vrow, text="Join VIP server", font=(App.FONT, 10, "bold"), fg=App.TEXT,
+                        bg=App.CARD, anchor="w", cursor="hand2")
+        vlbl.pack(side="left")
+        vlbl.bind("<Button-1>", lambda _e: self.vip_on.set(not self.vip_on.get()) or self.on_vip_toggle())
+        tk.Label(f, text="Off by default. When on, the reconnect sequence does not click Click play: it clicks "
+                         "Click Codes, then VIP server (one Click delay before each), then one Click delay "
+                         "later pastes the code below and presses Enter. The rest of the sequence goes on "
+                         "as usual. Click play is not needed while this is on. Server owner: the two "
+                         "clicks still happen, but the code is not pasted and no code is needed.",
+                 font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, anchor="w", justify="left",
+                 wraplength=400).pack(fill="x", pady=(4, 0))
+        for key, name in RECONNECT_VIP_SPOTS:
+            self._spot_row(f, key, name)
+        crow = tk.Frame(f, bg=App.CARD)
+        crow.pack(fill="x", pady=(6, 0))
+        tk.Label(crow, text="Code", font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
+                 width=17, anchor="w").pack(side="left")
+        self.vip_code_var = tk.StringVar(value=vip["code"])
+        self.vip_code_var.trace_add("write", lambda *_: self.save_soon())
+        ce = tk.Entry(crow, textvariable=self.vip_code_var, width=24, font=(App.FONT, 10),
+                      bg=App.LOGBG, fg=App.TEXT, insertbackground=App.TEXT, relief="flat",
+                      highlightthickness=1, highlightbackground=App.BORDER, highlightcolor=App.ACCENT)
+        ce.pack(side="left", ipady=3, padx=(0, 8))
+        ce.bind("<FocusOut>", lambda _e: self.commit_spots())
+        sw.flat_button(crow, "Paste", self.vip_code_paste).pack(side="left")
+        self.vip_owner = tk.BooleanVar(value=vip["server_owner"])
+        switch_row(f, "Server owner (skip the code)", self.vip_owner, self.on_vip_owner_toggle,
+                   App.CARD, App.TEXT)
+
+        tk.Frame(f, height=1, bg=App.BORDER).pack(fill="x", pady=(14, 10))
+
+        # add modifiers (off by default)
+        self.mod_vars = {}
+        mods = modifiers_settings()
+        mrow = tk.Frame(f, bg=App.CARD)
+        mrow.pack(fill="x")
+        self.mod_vars["enabled"] = tk.BooleanVar(value=mods["enabled"])
+        ToggleSwitch(mrow, self.mod_vars["enabled"], self.on_mod_toggle,
+                     parent_bg=App.CARD).pack(side="right")
+        self.mod_test_btn = sw.flat_button(mrow, "Test", self.toggle_mod_test)
+        self.mod_test_btn.pack(side="right", padx=(0, 10))
+        mlbl = tk.Label(mrow, text="Add modifiers", font=(App.FONT, 10, "bold"), fg=App.TEXT,
+                        bg=App.CARD, anchor="w", cursor="hand2")
+        mlbl.pack(side="left")
+        mlbl.bind("<Button-1>", lambda _e: self.mod_vars["enabled"].set(
+            not self.mod_vars["enabled"].get()) or self.on_mod_toggle())
+        tk.Label(f, text="Off by default. Only on the first retry window after a reconnect: presses \\ "
+                         "(UI navigation), opens Modifiers and presses Enter on the ones switched on "
+                         "below, then presses \\ again and the retry goes on as usual. Test runs it once, "
+                         f"{MODIFIER_TEST_COUNTDOWN}s after you press it - click into Roblox first.",
+                 font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, anchor="w", justify="left",
+                 wraplength=400).pack(fill="x", pady=(4, 4))
+        is_raid = raid_counting()
+        is_colossal = settings["family"] == "Colossal Raid"
+        mod_list = COLOSSAL_MODIFIER_LIST if is_colossal else MODIFIER_LIST
+        for key, name in mod_list:
+            lock = (is_raid and key == "oddball") or (is_colossal and key == "simple")
+            if is_colossal and key == "simple":
+                default_val = True
+            else:
+                default_val = False if lock else mods.get(key, False)
+            self.mod_vars[key] = tk.BooleanVar(value=default_val)
+            switch_row(f, name + ("  (not in raids)" if (is_raid and key == "oddball") else "")
+                       + ("  (always on)" if (is_colossal and key == "simple") else ""),
+                       self.mod_vars[key], self.on_mod_toggle, App.CARD, App.TEXT, locked=lock)
+        # mutual exclusion: evolution and boring can't both be on
+        if is_colossal:
+            self.mod_vars["evolution"].trace_add("write", lambda *_: self._mod_excl("evolution"))
+            self.mod_vars["boring"].trace_add("write", lambda *_: self._mod_excl("boring"))
+
+        self.note = tk.Label(self, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
+                             anchor="w", justify="left", wraplength=400)
+        self.note.pack(side="bottom", fill="x", padx=20, pady=(0, 12))   # always visible under the scroll area
+        holder.pack(side="top", fill="both", expand=True, padx=(18, 8), pady=(16, 8))
+
+        self.show_sub(self.sub)
+        self.refresh()
+        self.update_idletasks()
+        # as tall as the content, but never taller than the screen allows
+        maxh = max(260, int(self.winfo_screenheight() * 0.80) - self.note.winfo_reqheight() - 40)
+        self.canvas.configure(width=self.inner.winfo_reqwidth(),
+                              height=min(self.inner.winfo_reqheight(), maxh))
+        self.update_idletasks()
+        x = sw.winfo_x() + 30
+        y = max(0, min(sw.winfo_y() + 30, self.winfo_screenheight() - self.winfo_reqheight() - 60))
+        self.geometry(f"+{x}+{y}")
+        style_title_bar(self, App.BG)
+        nav_attach(self, "reconnect", sw.app)
+        reveal_window(self)
+        self.lift()
+        self.focus_force()
+
+    def _wheel(self, e):
+        self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+    # ----- sub tabs -----
+    def _spot_row(self, parent, key, name):
+        sw = self.sw
+        vx, vy = self.spot_vars[key]
+        row = tk.Frame(parent, bg=App.CARD)
+        row.pack(fill="x", pady=(6, 0))
+        tk.Label(row, text=name, font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD, width=17,
+                 anchor="w").pack(side="left")
+        for axis, var in (("X", vx), ("Y", vy)):
+            tk.Label(row, text=axis, font=(App.FONT, 9), fg=App.SUB,
+                     bg=App.CARD).pack(side="left", padx=(0, 3))
+            e = tk.Entry(row, textvariable=var, width=5, font=(App.FONT, 10),
+                         justify="center", bg=App.LOGBG, fg=App.TEXT,
+                         insertbackground=App.TEXT, relief="flat", highlightthickness=1,
+                         highlightbackground=App.BORDER, highlightcolor=App.ACCENT)
+            e.pack(side="left", ipady=3, padx=(0, 8))
+            e.bind("<FocusOut>", lambda _e: self.commit_spots())
+        sw.flat_button(row, "Pick",
+                       lambda k=key, n=name: self.pick_spot(k, n)).pack(side="left")
+        clear = tk.Label(row, text="Clear", font=(App.FONT, 8), fg=App.SUB, bg=App.CARD,
+                         cursor="hand2")
+        clear.pack(side="left", padx=(10, 0))
+        clear.bind("<Button-1>", lambda _e, k=key, n=name: self.clear_spot(k, n))
+        clear.bind("<Enter>", lambda _e, w=clear: w.configure(fg=App.TEXT))
+        clear.bind("<Leave>", lambda _e, w=clear: w.configure(fg=App.SUB))
+
+    def _image_row(self, parent, kind):
+        sw = self.sw
+        row = tk.Frame(parent, bg=App.CARD)
+        row.pack(fill="x", pady=(8, 0))
+        tk.Label(row, text=RECONNECT_IMAGE_NAMES[kind], font=(App.FONT, 10), fg=App.TEXT,
+                 bg=App.CARD, width=10, anchor="w").pack(side="left")
+        box = tk.Frame(row, bg=App.LOGBG, highlightthickness=1, highlightbackground=App.BORDER,
+                       width=self.SMALL_W + 10, height=self.SMALL_H + 10)
+        box.pack(side="left")
+        box.pack_propagate(False)
+        lbl = tk.Label(box, text="No picture", font=(App.FONT, 8), fg=App.SUB, bg=App.LOGBG)
+        lbl.pack(expand=True)
+        self.img_lbls[kind] = lbl
+        sw.flat_button(row, "Change", lambda k=kind: self.img_change(k)).pack(side="left", padx=(8, 0))
+        sw.flat_button(row, "Paste", lambda k=kind: self.img_paste(k)).pack(side="left", padx=(4, 0))
+        rm = tk.Label(row, text="Remove", font=(App.FONT, 8), fg=App.SUB, bg=App.CARD,
+                      cursor="hand2")
+        rm.pack(side="left", padx=(10, 0))
+        rm.bind("<Button-1>", lambda _e, k=kind: self.img_remove(k))
+        rm.bind("<Enter>", lambda _e, w=rm: w.configure(fg=App.TEXT))
+        rm.bind("<Leave>", lambda _e, w=rm: w.configure(fg=App.SUB))
+
+    def _make_thumb(self, filename, w, h):
+        path = override_path(filename)
+        img = _read_image(path) if path else None
+        if img is None:
+            return None
+        ih, iw = img.shape[:2]
+        k = min(w / iw, h / ih, 3.0)
+        img = cv2.resize(img, (max(1, int(iw * k)), max(1, int(ih * k))),
+                         interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+        ok, buf = cv2.imencode(".png", img)
+        return tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
+
+    def refresh_images(self):
+        for kind, filename in RECONNECT_ALL_IMAGES.items():
+            photo = self._make_thumb(filename, self.SMALL_W, self.SMALL_H)
+            self.img_thumbs[kind] = photo            # keep the PhotoImage alive
+            lbl = self.img_lbls.get(kind)
+            if lbl is not None:
+                if photo is not None:
+                    lbl.configure(image=photo, text="")
+                else:
+                    lbl.configure(image="", text="No picture")
+
+    def img_change(self, kind):
+        name = RECONNECT_IMAGE_NAMES[kind]
+        path = filedialog.askopenfilename(
+            parent=self, title=f'Pick your "{name}" picture',
+            filetypes=[("Pictures", "*.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")])
+        self.lift()
+        if not path:
+            return
+        if import_override_picture(path, RECONNECT_ALL_IMAGES[kind]):
+            self.refresh()
+            self.say(f'{name}: your picture is saved.', good=True)
+        else:
+            self.say("Could not read that picture.", error=True)
+
+    def img_paste(self, kind):
+        name = RECONNECT_IMAGE_NAMES[kind]
+        img = clipboard_image()
+        if img is None:
+            self.say("No screenshot on the clipboard. Take one first (Win+Shift+S), then press "
+                     "Paste.", error=True)
+        elif save_override_image(img, RECONNECT_ALL_IMAGES[kind]):
+            self.refresh()
+            self.say(f"{name}: pasted from the clipboard.", good=True)
+        else:
+            self.say("Could not save the picture.", error=True)
+
+    def img_remove(self, kind):
+        name = RECONNECT_IMAGE_NAMES[kind]
+        if remove_override_picture(RECONNECT_ALL_IMAGES[kind]):
+            self.refresh()
+            self.say(f"{name} picture removed.", good=True)
+        else:
+            self.say("Could not remove your picture.", error=True)
+
+    def show_sub(self, name):
+        self.sub = name
+        for tab, fr in self.sub_frames.items():
+            if tab == name:
+                fr.pack(fill="x")
+            else:
+                fr.pack_forget()
+        self.style_subtabs()
+
+    def style_subtabs(self):
+        """Tab colours + a '!' on the tab of the selected macro while it has an empty coordinate."""
+        if not hasattr(self, "sub_frames"):
+            return
+        used = reconnect_macro_tab()
+        spots = settings["reconnect"]["spots"]
+        for tab, lb in self.sub_btns.items():
+            on = tab == self.sub
+            incomplete = (tab == used
+                          and any(spots.get(k) is None for k, _n in reconnect_tab_spots(tab)))
+            lb.configure(text=tab + ("  !" if incomplete else ""),
+                         bg=App.ACCENT_BG if on else App.LOGBG,
+                         fg="#ffffff" if on else ("#fbbf24" if incomplete else App.SUB))
+        if self.sub == used:
+            txt = (f"Your macro ({settings['family']}) uses this tab: all {len(reconnect_tab_spots(tab))} "
+                   f"coordinates have to be filled in. The shared ones are the same in the other tab.")
+        else:
+            txt = (f"Not used by your macro ({settings['family']}) - it uses the {used} tab. "
+                   f"The first 4 are shared with that tab.")
+        self.sub_note.configure(text=txt)
+
+    # ----- state -----
+    def say(self, msg, error=False, good=False):
+        self.note.configure(text=msg, fg="#f87171" if error else "#34d399" if good else App.SUB)
+        if self.say_job:
+            self.after_cancel(self.say_job)
+            self.say_job = None
+        if msg and not error:
+            self.say_job = self.after(6000, lambda: self.note.configure(text=""))
+
+    def refresh(self):
+        """The thumbnails, the 'still needed' line and the switch follow what is set right now."""
+        self.refresh_images()
+        self.update_requirements()
+
+    def update_requirements(self):
+        """The 'still needed' line and the switch follow what is set right now."""
+        if hasattr(self, "vip_on") and self.vip_on.get() and reconnect_vip_missing():
+            self.vip_on.set(False)              # something Join VIP server needs is gone: switch it off
+            settings["reconnect"]["vip"]["enabled"] = False
+            save_stats()
+        missing = reconnect_missing()
+        if missing:
+            self.req.configure(text="Fill in before Reconnect can be turned on: "
+                                    + ", ".join(missing), fg="#fbbf24")
+            if self.v_on.get():                 # something it needs is gone: switch it off
+                self.v_on.set(False)
+                settings["reconnect"]["enabled"] = False
+                save_stats()
+        else:
+            self.req.configure(text="Everything Reconnect needs is set.", fg="#34d399")
+        self.style_subtabs()
+        self.sw.update_reconnect_status()
+
+    def on_toggle(self):
+        if self.v_on.get() and reconnect_missing():
+            self.v_on.set(False)                # can't be turned on yet
+            self.say("Fill in " + ", ".join(reconnect_missing()) + " first", error=True)
+            return
+        settings["reconnect"]["enabled"] = bool(self.v_on.get())
+        save_stats()
+        self.sw.update_reconnect_status()
+        self.say("Reconnect is on" if self.v_on.get() else "Reconnect is off", good=self.v_on.get())
+
+    # ----- join VIP server -----
+    def vip_code_paste(self):
+        try:
+            text = self.clipboard_get().strip()
+        except tk.TclError:
+            text = ""
+        if not text:
+            self.say("Nothing to paste: copy the VIP code first", error=True)
+            return
+        self.vip_code_var.set(text)
+        self.commit_spots()
+        self.say("VIP code pasted", good=True)
+
+    def on_vip_owner_toggle(self):
+        settings["reconnect"]["vip"]["server_owner"] = bool(self.vip_owner.get())
+        save_stats()
+        self.update_requirements()          # no code needed any more (or needed again)
+        self.say("Server owner is on: the code will not be pasted" if self.vip_owner.get()
+                 else "Server owner is off: the code is pasted again", good=self.vip_owner.get())
+
+    def on_vip_toggle(self):
+        want = bool(self.vip_on.get())
+        self.commit_spots()                     # what was just typed / picked counts
+        if want and reconnect_vip_missing():
+            self.vip_on.set(False)              # can't be turned on yet
+            self.say("Fill in " + ", ".join(reconnect_vip_missing()) + " first", error=True)
+            return
+        settings["reconnect"]["vip"]["enabled"] = bool(self.vip_on.get())
+        save_stats()
+        self.update_requirements()
+        self.say("Join VIP server is on" if self.vip_on.get() else "Join VIP server is off",
+                 good=self.vip_on.get())
+
+    # ----- add modifiers -----
+    def _mod_excl(self, changed):
+        if settings["family"] != "Colossal Raid":
+            return
+        ev = self.mod_vars.get("evolution")
+        bo = self.mod_vars.get("boring")
+        if ev is None or bo is None:
+            return
+        if changed == "evolution" and ev.get():
+            bo.set(False)
+            self.on_mod_toggle()
+        elif changed == "boring" and bo.get():
+            ev.set(False)
+            self.on_mod_toggle()
+
+    def on_mod_toggle(self):
+        new = {k: bool(v.get()) for k, v in self.mod_vars.items()}
+        if settings["family"] == "Colossal Raid":
+            new["simple"] = True   # simple is always on
+        if raid_counting():             # Oddball is locked off in raids: keep what a mission macro saved
+            new["oddball"] = bool(settings["reconnect"].get("modifiers", {}).get("oddball", False))
+        settings["reconnect"][_modifiers_key()] = new
+        save_stats()
+        mod_list = COLOSSAL_MODIFIER_LIST if settings["family"] == "Colossal Raid" else MODIFIER_LIST
+        if self.mod_vars["enabled"].get():
+            on = [name for key, name in mod_list if self.mod_vars[key].get()]
+            self.say("Add modifiers is on (" + (", ".join(on) or "no modifier picked") + ")", good=True)
+        else:
+            self.say("Add modifiers is off")
+
+    def set_mod_test_button(self, running):
+        try:
+            self.mod_test_btn.configure(text="Stop test" if running else "Test")
+        except tk.TclError:
+            pass
+
+    def toggle_mod_test(self):
+        if modifier_test_running():
+            modifier_test_stop()
+            return
+        if worker is not None and worker.is_alive():
+            self.say("Stop the macro first, then test the modifiers", error=True)
+            return
+        self.on_mod_toggle()
+        modifier_test_start()
+        self.set_mod_test_button(True)
+        self.after(100, self.poll_mod_test)
+
+    def poll_mod_test(self):
+        try:
+            while True:
+                msg, kind = _mod_test["msgs"].get_nowait()
+                if kind == "done":
+                    self.set_mod_test_button(False)
+                    return
+                self.say(msg, error=(kind == "error"), good=(kind == "good"))
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        if modifier_test_running() or not _mod_test["msgs"].empty():
+            self.after(100, self.poll_mod_test)
+        else:
+            self.set_mod_test_button(False)
+
+    # ----- the coordinates -----
+    def pick_spot(self, key, name):
+        def picked(x, y):
+            self.spot_vars[key][0].set(str(x))
+            self.spot_vars[key][1].set(str(y))
+            self.commit_spots()
+            self.say(f"{name} set to {x}, {y}", good=True)
+        pick_screen_spot(self, f"Click on: {name}   (Esc to cancel)", picked)
+
+    def clear_spot(self, key, name):
+        self.spot_vars[key][0].set("")
+        self.spot_vars[key][1].set("")
+        self.commit_spots()
+        self.say(f"{name} cleared", good=True)
+
+    def save_soon(self):
+        if self.save_job:
+            self.after_cancel(self.save_job)
+        self.save_job = self.after(500, self.commit_spots)
+
+    def commit_spots(self):
+        if self.save_job:
+            try:
+                self.after_cancel(self.save_job)
+            except tk.TclError:
+                pass
+            self.save_job = None
+        spots = settings["reconnect"]["spots"]
+        if hasattr(self, "vip_code_var"):
+            settings["reconnect"]["vip"]["code"] = self.vip_code_var.get().strip()
+        if hasattr(self, "delay_var"):
+            try:
+                d = float(self.delay_var.get().strip().replace(",", "."))
+                lo, hi = RECONNECT_CLICK_DELAY_RANGE
+                settings["reconnect"]["click_delay"] = float(min(hi, max(lo, d)))
+            except ValueError:
+                pass                            # empty / half typed: keep the last good value
+        if hasattr(self, "play_var"):
+            try:
+                d = float(self.play_var.get().strip().replace(",", "."))
+                lo, hi = RECONNECT_CLICK_DELAY_RANGE
+                settings["reconnect"]["play_delay"] = float(min(hi, max(lo, d)))
+            except ValueError:
+                pass
+        for key, (vx, vy) in self.spot_vars.items():
+            try:
+                x, y = int(vx.get()), int(vy.get())
+                if x >= 0 and y >= 0:
+                    spots[key] = [x, y]
+            except ValueError:
+                if not vx.get().strip() and not vy.get().strip():
+                    spots[key] = None           # both empty = not set
+        save_stats()
+        self.update_requirements()
+
+    def close(self):
+        if modifier_test_running():
+            modifier_test_stop()
+        self.commit_spots()
+        self.destroy()
+
+
 class ConfigEditorWindow(tk.Toplevel):
     """Every timing of the routine, one part at a time: Movement + the three ability configs.
     Pick the part in the dropdown at the top and change a value - it is checked and saved at once
@@ -6151,7 +11606,7 @@ class ConfigEditorWindow(tk.Toplevel):
 
     def __init__(self, settings_win):
         super().__init__(settings_win)
-        self.withdraw()
+        prepare_window(self)
         self.sw = settings_win
         self.section = (settings["config_section"] if settings.get("config_section") in CONFIG_SECTIONS
                         else CONFIG_SECTIONS[0])      # opens on the part picked last time
@@ -6209,7 +11664,8 @@ class ConfigEditorWindow(tk.Toplevel):
         x, y = settings_win.winfo_x() + 30, settings_win.winfo_y() + 30
         self.geometry(f"520x640+{x}+{y}")
         style_title_bar(self, App.BG)
-        self.deiconify()
+        nav_attach(self, "edit configs", settings_win.app)
+        reveal_window(self)
         self.lift()
         self.focus_force()
 
@@ -6465,19 +11921,21 @@ class ConfigEditorWindow(tk.Toplevel):
 
     def close(self):
         self.commit()
-        self.destroy()
+        fade_close(self)
 
 
 class GuideWindow(tk.Toplevel):
-    """Guide: shows guides/build_<name>.md of the picked config (Blood Awakening -> build_blood.md,
-    see GUIDE_NAMES). No tabs, just the one page.
-    Markdown: # headings, **bold**, *italic*, `code`, ``` blocks, - / 1. lists, > quotes, ---, [links](url),
+    """Guide: shows guides/<name>.md (or build_<name>.md) of the picked config (Blood Awakening ->
+    build_blood.md, Discord -> webhook.md, see GUIDE_NAMES). No tabs, just the one page.
+    Markdown: # headings, **bold**, *italic*, `code`, ``` blocks, - / 1. lists, > quotes, ---, [links](url)
+    (blue), | tables | (header row + --- separator row, :--- / :---: / ---: for alignment),
     and pictures on their own line: ![text](images/pic.png) - the path is inside the guides folder
-    (png / jpg / webp / bmp / gif), big pictures are shrunk to fit the window width."""
+    (png / jpg / webp / bmp), or a web address: ![text](https://site/pic.png) - downloaded once and
+    cached. Big pictures are shrunk to fit the window width."""
 
     def __init__(self, settings_win, family):
         super().__init__(settings_win)
-        self.withdraw()
+        prepare_window(self)
         self.sw = settings_win
         self.family = family
         self.title(f"ymir - guide - {family}")
@@ -6489,7 +11947,7 @@ class GuideWindow(tk.Toplevel):
         self.transient(settings_win)
         self.attributes("-topmost", True)
         self.minsize(460, 400)
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.protocol("WM_DELETE_WINDOW", lambda: fade_close(self))
 
         wrap = tk.Frame(self, bg=App.CARD, highlightbackground=App.BORDER,
                         highlightthickness=App.CARD_BW)
@@ -6505,9 +11963,12 @@ class GuideWindow(tk.Toplevel):
         self.dividers = []          # ridge lines (# / ##) embedded in the text, stretched to the window width
         self.div_end = "1.0"
         self.photos = []            # keeps the shown pictures alive (tk drops them otherwise)
+        self.tables = []            # table frames embedded in the text (destroyed on every reload)
         self.has_images = False
         self.img_w = 0              # window width the pictures were scaled for
         self.refit_job = None
+        self.web_job = None         # polls the background downloads of web pictures
+        self.web_seen = _guide_web["version"]
         self.text.bind("<Configure>", lambda _e: self.on_resize(), add="+")
         self.text.bind("<Key>", lambda e: "break" if e.state & 4 == 0 else None)   # read-only
         self.bind("<MouseWheel>", lambda e: self.text.yview_scroll(-1 if e.delta > 0 else 1, "units"))
@@ -6515,9 +11976,20 @@ class GuideWindow(tk.Toplevel):
         self.geometry(f"560x640+{settings_win.winfo_x() + 40}+{settings_win.winfo_y() + 40}")
         self.load()
         style_title_bar(self, App.BG)
-        self.deiconify()
+        nav_attach(self, "guide", settings_win.app)
+        reveal_window(self)
         self.lift()
         self.focus_force()
+
+    @staticmethod
+    def link_color():
+        """Links are always blue (whatever the theme's accent is); a darker blue on light themes."""
+        try:
+            c = App.CARD.lstrip("#")
+            lum = 0.299 * int(c[0:2], 16) + 0.587 * int(c[2:4], 16) + 0.114 * int(c[4:6], 16)
+        except (ValueError, IndexError, AttributeError):
+            lum = 0
+        return "#1a5fd0" if lum > 150 else "#4da3ff"
 
     def setup_tags(self):
         t, f = self.text, App.FONT
@@ -6532,9 +12004,10 @@ class GuideWindow(tk.Toplevel):
                         lmargin2=12, spacing1=0, spacing3=0)
         t.tag_configure("quote", foreground=App.SUB, lmargin1=14, lmargin2=14)
         t.tag_configure("bullet", lmargin1=14, lmargin2=30)
+        t.tag_configure("bullet2", lmargin1=36, lmargin2=52)
         t.tag_configure("rule", font=(f, 4), foreground=App.BORDER)
         t.tag_configure("dim", foreground=App.SUB)
-        t.tag_configure("link", foreground=App.ACCENT_SOFT, underline=True)
+        t.tag_configure("link", foreground=self.link_color(), underline=True)
         t.tag_bind("link", "<Enter>", lambda _e: t.configure(cursor="hand2"))
         t.tag_bind("link", "<Leave>", lambda _e: t.configure(cursor="arrow"))
 
@@ -6546,6 +12019,8 @@ class GuideWindow(tk.Toplevel):
     def load(self):
         name = GUIDE_NAMES.get(self.family, re.sub(r"\W+", "_", self.family.lower()))
         fname = f"build_{name}.md"
+        if not os.path.exists(guide_path(fname)):
+            fname = f"{name}.md"
         try:
             with open(guide_path(fname), "r", encoding="utf-8-sig") as fh:
                 md = fh.read()
@@ -6556,6 +12031,9 @@ class GuideWindow(tk.Toplevel):
         for d in self.dividers:
             d.destroy()
         self.dividers = []
+        for tb in self.tables:
+            tb.destroy()
+        self.tables = []
         self.photos = []
         self.has_images = False
         t.delete("1.0", "end")
@@ -6585,13 +12063,49 @@ class GuideWindow(tk.Toplevel):
         self.load()
         self.text.yview_moveto(frac)
 
+    def poll_web(self):
+        """While web pictures are downloading: re-render the page each time one has arrived."""
+        self.web_job = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        with _guide_web_lock:
+            version, busy = _guide_web["version"], bool(_guide_web["loading"])
+        if version != self.web_seen:
+            self.web_seen = version
+            self.refit_images()
+        if busy:
+            self.web_job = self.after(300, self.poll_web)
+
+    def web_status(self, url):
+        """'loading' | 'failed' for a web picture that is not in the cache (starts the download)."""
+        cached = guide_cache_file(url)
+        if cached and os.path.exists(cached):
+            return "ok"
+        with _guide_web_lock:
+            if url in _guide_web["failed"]:
+                return "failed"
+        guide_web_start(url)
+        if self.web_job is None:
+            self.web_job = self.after(300, self.poll_web)
+        return "loading"
+
     def load_image(self, rel):
-        """guides/<rel> -> tk.PhotoImage scaled to the window width (no PIL needed: cv2 decodes it)."""
-        rel = urllib.parse.unquote(rel.strip()).replace("\\", "/")
+        """guides/<rel> or a web address -> tk.PhotoImage scaled to the window width (no PIL needed:
+        cv2 decodes it). None when it is missing / still downloading / not a picture."""
+        rel = urllib.parse.unquote(rel.strip()).replace("\\", "/") if not is_web_url(rel) else rel.strip()
         while rel.startswith("./"):
             rel = rel[2:]
         try:
-            data = np.fromfile(guide_path(rel), dtype=np.uint8)
+            if is_web_url(rel):
+                cached = guide_cache_file(rel)
+                if not cached or not os.path.exists(cached):
+                    return None
+                data = np.fromfile(cached, dtype=np.uint8)
+            else:
+                data = np.fromfile(guide_path(rel), dtype=np.uint8)
             img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
         except (OSError, ValueError):
             return None
@@ -6654,30 +12168,118 @@ class GuideWindow(tk.Toplevel):
                 t.insert("end", text[pos:m.start()], tags)
             tok = m.group(0)
             if tok.startswith("***"):
-                t.insert("end", tok[3:-3], tags + ("bolditalic",))
+                self.inline(tok[3:-3], *(tags + ("bolditalic",)))
             elif tok.startswith("**"):
-                t.insert("end", tok[2:-2], tags + ("bold",))
+                self.inline(tok[2:-2], *(tags + ("bold",)))
             elif tok.startswith("`"):
                 t.insert("end", tok[1:-1], tags + ("code",))
             elif tok.startswith("["):
                 label, url = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok).groups()
                 tag = f"link{len(t.tag_names())}"
-                t.tag_configure(tag, foreground=App.ACCENT_SOFT, underline=True)
+                t.tag_configure(tag, foreground=self.link_color(), underline=True)
                 t.tag_bind(tag, "<Button-1>", lambda _e, u=url: webbrowser.open(u))
                 t.tag_bind(tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
                 t.tag_bind(tag, "<Leave>", lambda _e: t.configure(cursor="arrow"))
                 t.insert("end", label, tags + (tag,))
             else:
-                t.insert("end", tok[1:-1], tags + ("italic",))
+                self.inline(tok[1:-1], *(tags + ("italic",)))
             pos = m.end()
         if pos < len(text):
             t.insert("end", text[pos:], tags)
 
+    TABLE_SEP = re.compile(r"\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*")
+    LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+
+    @staticmethod
+    def split_row(line):
+        """'| a | b |' -> ['a', 'b'] (\\| inside a cell is a literal bar)."""
+        s = line.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|") and not s.endswith("\\|"):
+            s = s[:-1]
+        return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", s)]
+
+    def is_table_start(self, lines, i):
+        if i + 1 >= len(lines) or "|" not in lines[i]:
+            return False
+        if not self.TABLE_SEP.fullmatch(lines[i + 1].strip()) or "-" not in lines[i + 1]:
+            return False
+        return len(self.split_row(lines[i])) == len(self.split_row(lines[i + 1]))
+
+    def table(self, header, aligns, rows):
+        """A markdown table as a grid of cells (embedded in the text). Cell text is shown without
+        the ** / * / ` marks; a cell holding a [link](url) turns blue and opens it when clicked."""
+        t = self.text
+        ncols = len(header)
+        rows = [(r + [""] * ncols)[:ncols] for r in rows]
+
+        def plain(s):
+            s = self.LINK_RE.sub(lambda m: m.group(1), s)
+            return re.sub(r"\*\*\*(.+?)\*\*\*|\*\*(.+?)\*\*|`([^`]+)`|(?<![\w*])\*([^*\s][^*]*?)\*(?![\w*])",
+                          lambda m: next(g for g in m.groups() if g is not None), s)
+
+        weights = []
+        for c in range(ncols):
+            longest = max(len(plain(x)) for x in [header[c]] + [r[c] for r in rows])
+            weights.append(min(40, max(6, longest)))
+        tw = t.winfo_width()
+        self.img_w = tw             # a resize re-renders the page, so the table refits the new width
+        self.has_images = True
+        avail = max(160, (tw if tw > 100 else 520) - 70)
+        wrap = [max(50, int(avail * w / sum(weights))) for w in weights]
+
+        frame = tk.Frame(t, bg=App.FIELD_EDGE)
+        anchor = {"l": "w", "c": "center", "r": "e"}
+        for r, row in enumerate([header] + rows):
+            is_head = r == 0
+            bg = App.FIELD if is_head else (App.CARD if r % 2 else App.LOGBG)
+            for c, cell in enumerate(row):
+                link = self.LINK_RE.search(cell)
+                whole_code = re.fullmatch(r"`[^`]+`", cell.strip()) is not None
+                font = (App.FONT, 10, "bold") if is_head else ((App.MONO, 9) if whole_code else (App.FONT, 10))
+                fg = App.ACCENT_TEXT if is_head else (App.ACCENT_SOFT if whole_code else App.TEXT)
+                if link:
+                    fg = self.link_color()
+                    font = (font[0], font[1], "underline")
+                lab = tk.Label(frame, text=plain(cell), font=font, fg=fg, bg=bg, wraplength=wrap[c],
+                               justify={"l": "left", "c": "center", "r": "right"}[aligns[c]],
+                               anchor=anchor[aligns[c]], padx=8, pady=4)
+                if link:
+                    url = link.group(2)
+                    lab.configure(cursor="hand2")
+                    lab.bind("<Button-1>", lambda _e, u=url: webbrowser.open(u))
+                lab.grid(row=r, column=c, sticky="nsew", padx=(1 if c == 0 else 0, 1),
+                         pady=(1 if r == 0 else 0, 1))
+        for c in range(ncols):
+            frame.grid_columnconfigure(c, weight=weights[c])
+        self.tables.append(frame)
+        t.window_create("end", window=frame, padx=0, pady=6)
+        t.insert("end", "\n")
+
     def render(self, md):
         t = self.text
         in_code = False
-        for raw in md.replace("\r\n", "\n").split("\n"):
+        lines = md.replace("\r\n", "\n").split("\n")
+        skip_to = 0                 # lines before this index were already used by a table
+        for idx, raw in enumerate(lines):
+            if idx < skip_to:
+                continue
             line = raw.rstrip()
+            if not in_code and self.is_table_start(lines, idx):
+                header = self.split_row(lines[idx])
+                aligns = []
+                for spec in self.split_row(lines[idx + 1]):
+                    left, right = spec.startswith(":"), spec.endswith(":")
+                    aligns.append("c" if left and right else "r" if right else "l")
+                end = idx + 2
+                rows = []
+                while end < len(lines) and lines[end].strip() and "|" in lines[end]:
+                    rows.append(self.split_row(lines[end]))
+                    end += 1
+                self.table(header, aligns, rows)
+                skip_to = end
+                continue
             if line.strip().startswith("```"):
                 in_code = not in_code
                 continue
@@ -6691,9 +12293,23 @@ class GuideWindow(tk.Toplevel):
             m = re.fullmatch(r'!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)', stripped)
             if m:
                 self.has_images = True
-                photo = self.load_image(m.group(2))
-                if photo is None:
-                    t.insert("end", f"[picture not found: {m.group(2)}]\n", "dim")
+                src = m.group(2)
+                web = is_web_url(src)
+                status = self.web_status(src) if web else "ok"
+                photo = self.load_image(src) if status == "ok" else None
+                if photo is None and status == "loading":
+                    t.insert("end", "Loading picture...\n", "dim")
+                elif photo is None and web:
+                    tag = f"link{len(t.tag_names())}"
+                    t.tag_configure(tag, foreground=self.link_color(), underline=True)
+                    t.tag_bind(tag, "<Button-1>", lambda _e, u=src: webbrowser.open(u))
+                    t.tag_bind(tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+                    t.tag_bind(tag, "<Leave>", lambda _e: t.configure(cursor="arrow"))
+                    t.insert("end", "Could not load the picture (no internet?) - ", "dim")
+                    t.insert("end", "open it in the browser", (tag,))
+                    t.insert("end", "\n")
+                elif photo is None:
+                    t.insert("end", f"[picture not found: {src}]\n", "dim")
                 else:
                     self.photos.append(photo)
                     t.image_create("end", image=photo, padx=0, pady=6)
@@ -6714,9 +12330,10 @@ class GuideWindow(tk.Toplevel):
                 continue
             m = re.match(r"[-*+]\s+(.*)", stripped)
             if m:
-                indent = (len(line) - len(line.lstrip())) // 2
-                t.insert("end", "\u2022 ", "bullet")
-                self.inline(m.group(1), "bullet")
+                deep = (len(line) - len(line.lstrip())) >= 2
+                tag = "bullet2" if deep else "bullet"
+                t.insert("end", "\u25e6 " if deep else "\u2022 ", tag)
+                self.inline(m.group(1), tag)
                 t.insert("end", "\n")
                 continue
             m = re.match(r"(\d+)[.)]\s+(.*)", stripped)
@@ -6731,6 +12348,48 @@ class GuideWindow(tk.Toplevel):
                 continue
             self.inline(stripped, )
             t.insert("end", "\n")
+
+
+def image_conf_default(filename):
+    """The built-in confidence (match threshold) of a picture, before its slider was moved."""
+    if filename == SHIKI_ABILITY4_FILE:
+        try:
+            return float(tv("Shiki", "icon_threshold"))      # that config's own field
+        except Exception:  # noqa: BLE001
+            return SHIKI_ABILITY4_THRESHOLD
+    table = {TEMPLATE_FILE: THRESHOLD, ALT_RETRY_FILE: ALT_RETRY_THRESHOLD,
+             START_TEMPLATE_FILE: START_THRESHOLD, GRAB_FILE: GRAB_THRESHOLD,
+             RAID_SKIP_FILE: RAID_SKIP_THRESHOLD, RAID_START_FILE: RAID_START_THRESHOLD,
+             RAID_FINISH_FILE: RAID_FINISH_THRESHOLD, RAID_HEATWAVE_FILE: RAID_HEATWAVE_THRESHOLD}
+    for f in RESULT_FILES.values():
+        table[f] = RESULT_THRESHOLD
+    for f in LOOT_FILES.values():
+        table[f] = LOOT_THRESHOLD
+    return table.get(filename, CUSTOM_IMG_THRESHOLD)
+
+
+def image_conf(filename, default=None):
+    """How well a picture has to match to count as seen: its slider in Settings > Fix image
+    detection if it was moved, else `default` (or the picture's built-in value)."""
+    v = settings.get("image_conf", {}).get(filename)
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(min(IMAGE_CONF_MAX, max(IMAGE_CONF_MIN, v)))
+    return image_conf_default(filename) if default is None else default
+
+
+def set_image_conf(filename, value):
+    """Remember a slider value (a value equal to the default just forgets the override)."""
+    v = round(float(min(IMAGE_CONF_MAX, max(IMAGE_CONF_MIN, value))), 2)
+    store = settings.setdefault("image_conf", {})
+    if abs(v - image_conf_default(filename)) < 0.005:
+        store.pop(filename, None)
+    else:
+        store[filename] = v
+
+
+def all_picture_names():
+    """Every picture that has a Confidence slider: the macro's own + those of custom macros."""
+    return [f for _l, f in ASSET_LIST] + [n for n, _u in macro_picture_list()]
 
 
 ASSET_LIST = (
@@ -6880,6 +12539,12 @@ def asset_test_entries():
                 if not override_path(name) and 0 <= x0 < x1 <= tpls[quality].shape[1]:
                     tpls[quality + " word"] = tpls[quality][:, x0:x1]
         entries.append((filename, tpls, thr, mask, kind))
+    for name, _users in macro_picture_list():          # the pictures of custom macros (Macros tab)
+        try:
+            tpls = {"normal": load_template(name)}
+        except FileNotFoundError:
+            tpls = {}
+        entries.append((name, tpls, CUSTOM_IMG_THRESHOLD, None, None))
     return entries
 
 
@@ -6887,19 +12552,15 @@ def asset_test_scan(screen, entries, scale):
     """Look for every picture on one screenshot (already scaled to 1080p size).
     Returns {file name: True (seen) / False (not seen) / None (no picture)}."""
     relax_by = SCALE_THRESHOLD_RELAX if abs(scale - 1.0) > 0.01 else 0.0
-    fix = bool(settings.get("fix_loot"))
     sources, smalls, out = {}, {}, {}
     for filename, tpls, thr, mask, kind in entries:
         if not tpls:
             out[filename] = None
             continue
-        thr -= relax_by
+        thr = image_conf(filename) - relax_by       # the Confidence slider of that picture
         sizes = None
         if kind == "retry" and relax_by:
             sizes = RETRY_SCALES
-        elif kind == "loot" and fix:
-            sizes = LOOT_FIX_SCALES
-            thr -= LOOT_FIX_RELAX
         if mask not in sources:
             sources[mask] = mask(screen) if mask else screen
         src = sources[mask]
@@ -6922,6 +12583,336 @@ def asset_test_scan(screen, entries, scale):
     return out
 
 
+class ConfSlider(tk.Canvas):
+    """A slim slider for a picture's confidence (IMAGE_CONF_MIN .. IMAGE_CONF_MAX, steps of 0.01).
+    A small tick marks the default. Drag it; on_change(v) fires while dragging, on_release(v)
+    when the mouse is let go. Double-click puts it back on the default (when it has one)."""
+    PAD = 10
+
+    def __init__(self, parent, value, default=None, on_change=None, on_release=None, bg=None):
+        super().__init__(parent, height=24, bg=bg or App.CARD, highlightthickness=0, bd=0,
+                         cursor="hand2")
+        self.value = round(float(min(IMAGE_CONF_MAX, max(IMAGE_CONF_MIN, value))), 2)
+        self.default = default
+        self.on_change, self.on_release = on_change, on_release
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Button-1>", self._drag)
+        self.bind("<B1-Motion>", self._drag)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Double-Button-1>", self._reset)
+
+    def _x(self, v):
+        w = max(self.winfo_width(), 2 * self.PAD + 10)
+        return self.PAD + (w - 2 * self.PAD) * (v - IMAGE_CONF_MIN) / (IMAGE_CONF_MAX - IMAGE_CONF_MIN)
+
+    def _value_at(self, x):
+        w = max(self.winfo_width(), 2 * self.PAD + 10)
+        t = (x - self.PAD) / (w - 2 * self.PAD)
+        v = IMAGE_CONF_MIN + min(1.0, max(0.0, t)) * (IMAGE_CONF_MAX - IMAGE_CONF_MIN)
+        return round(v, 2)
+
+    def redraw(self):
+        try:
+            self.delete("all")
+            w = max(self.winfo_width(), 2 * self.PAD + 10)
+            y = 12
+            self.create_line(self.PAD, y, w - self.PAD, y, width=4, fill=App.FIELD_EDGE,
+                             capstyle="round")
+            x = self._x(self.value)
+            self.create_line(self.PAD, y, x, y, width=4, fill=App.ACCENT, capstyle="round")
+            if self.default is not None:
+                dx = self._x(self.default)
+                self.create_line(dx, y - 7, dx, y + 7, width=1, fill=App.SUB)
+            self.create_oval(x - 7, y - 7, x + 7, y + 7, fill=App.TEXT, outline=App.ACCENT, width=2)
+        except tk.TclError:
+            pass
+
+    def set(self, value):
+        """Move the knob without firing on_change."""
+        self.value = round(float(min(IMAGE_CONF_MAX, max(IMAGE_CONF_MIN, value))), 2)
+        self.redraw()
+
+    def _drag(self, e):
+        v = self._value_at(e.x)
+        if v != self.value:
+            self.value = v
+            self.redraw()
+            if self.on_change:
+                self.on_change(v)
+
+    def _release(self, _e):
+        if self.on_release:
+            self.on_release(self.value)
+
+    def _reset(self, _e):
+        if self.default is None:
+            return
+        self.value = round(float(self.default), 2)
+        self.redraw()
+        if self.on_change:
+            self.on_change(self.value)
+        if self.on_release:
+            self.on_release(self.value)
+
+
+class ImageEditorWindow(tk.Toplevel):
+    """Fix image detection > Change: edit a picture - drag a box and Crop, Rotate, Undo, Reset.
+    Save writes it into asset_override under the picture's name (a built-in picture becomes
+    the user's own copy). Always its own window, even with 'Less windows' on."""
+    MAX_ZOOM = 12
+
+    def __init__(self, asset_win, filename, label, img, from_builtin):
+        super().__init__(asset_win)
+        prepare_window(self)
+        self.asset, self.filename, self.label = asset_win, filename, label
+        self.from_builtin = from_builtin        # the picture shown is a built-in (1080p) one
+        self.orig = None if img is None else img.copy()
+        self.orig_builtin = from_builtin
+        self.img = None if img is None else img.copy()
+        self.undo_stack = []                    # [(picture, from_builtin)]
+        self.sel = None                         # (x1, y1, x2, y2) in picture pixels
+        self.drag0 = None
+        self.photo = None
+        self.k, self.ox, self.oy = 1.0, 0, 0
+        self.title("ymir - edit picture")
+        try:
+            self.iconbitmap(asset_path(ICON_FILE))
+        except (tk.TclError, OSError):
+            pass
+        self.configure(bg=App.BG)
+        self.transient(asset_win)
+        self.attributes("-topmost", True)
+        self.minsize(520, 420)
+        sw = asset_win.sw
+
+        bottom = tk.Frame(self, bg=App.BG)
+        bottom.pack(side="bottom", fill="x", padx=18, pady=(8, 14))
+        sw.flat_button(bottom, "Save", self.save).pack(side="right")
+        sw.flat_button(bottom, "Cancel", self.close).pack(side="right", padx=(0, 8))
+        self.info = tk.Label(bottom, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
+                             anchor="w")
+        self.info.pack(side="left", padx=(0, 10))
+        sw.flat_button(bottom, "Open", self.open_file).pack(side="left")   # after the size text
+
+        tk.Label(self, text=f"Edit: {label}", font=(App.FONT, 11, "bold"), fg=App.TEXT,
+                 bg=App.BG, anchor="w").pack(side="top", fill="x", padx=18, pady=(14, 0))
+        tk.Label(self, text="Drag on the picture to select an area, then press Crop. Open = pick a "
+                            "picture file to use instead. "
+                            + ("This is a built-in picture: Save makes your own copy of it "
+                               "in asset_override." if from_builtin else
+                               "Save puts your picture in asset_override."),
+                 font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w", justify="left",
+                 wraplength=640).pack(side="top", fill="x", padx=18, pady=(0, 8))
+        tools = tk.Frame(self, bg=App.BG)
+        tools.pack(side="top", fill="x", padx=18, pady=(0, 8))
+        for text, cmd in (("Crop", self.crop), ("Undo", self.undo), ("Reset", self.reset_all)):
+            sw.flat_button(tools, text, cmd).pack(side="left", padx=(0, 6))
+
+        self.canvas = tk.Canvas(self, bg=App.LOGBG, highlightthickness=1,
+                                highlightbackground=App.BORDER, bd=0, cursor="crosshair")
+        self.canvas.pack(side="top", fill="both", expand=True, padx=18, pady=(0, 4))
+        self.canvas.bind("<Configure>", lambda _e: self.redraw())
+        self.canvas.bind("<Button-1>", self._press)
+        self.canvas.bind("<B1-Motion>", self._motion)
+        self.canvas.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Return>", lambda _e: self.crop())
+        self.bind("<Escape>", lambda _e: self._clear_sel())
+        self.bind("<Control-z>", lambda _e: self.undo())
+
+        self.update_idletasks()
+        x, y = asset_win.winfo_x() + 40, asset_win.winfo_y() + 40
+        self.geometry(f"720x580+{x}+{y}")
+        style_title_bar(self, App.BG)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        reveal_window(self)
+        self.lift()
+        self.focus_force()
+        self._update_info()
+
+    # ----- drawing -----
+    def _update_info(self, note=None):
+        if self.img is None:
+            text = "No picture yet - press Open to pick one"
+        else:
+            h, w = self.img.shape[:2]
+            text = f"{w} x {h} px"
+        if self.sel:
+            text += f"   -   selection {self.sel[2] - self.sel[0]} x {self.sel[3] - self.sel[1]}"
+        if note:
+            text = note
+        try:
+            self.info.configure(text=text)
+        except tk.TclError:
+            pass
+
+    def redraw(self):
+        try:
+            cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+            if cw < 40 or ch < 40:
+                return
+            if self.img is None:
+                self.canvas.delete("all")
+                self.canvas.create_text(cw // 2, ch // 2, text="No picture yet.\nPress Open to pick one.",
+                                        fill=App.SUB, font=(App.FONT, 11), justify="center")
+                return
+            h, w = self.img.shape[:2]
+            k = max(0.05, min((cw - 24) / w, (ch - 24) / h, self.MAX_ZOOM))
+            dw, dh = max(1, round(w * k)), max(1, round(h * k))
+            shown = cv2.resize(self.img, (dw, dh),
+                               interpolation=cv2.INTER_NEAREST if k >= 1 else cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".png", shown)
+            if not ok:
+                return
+            self.photo = tk.PhotoImage(data=base64.b64encode(buf.tobytes()))
+            self.k, self.ox, self.oy = k, (cw - dw) // 2, (ch - dh) // 2
+            self.canvas.delete("all")
+            self.canvas.create_rectangle(self.ox - 1, self.oy - 1, self.ox + dw, self.oy + dh,
+                                         outline=App.FIELD_EDGE)
+            self.canvas.create_image(self.ox, self.oy, anchor="nw", image=self.photo)
+            self._draw_sel()
+        except tk.TclError:
+            pass
+
+    def _draw_sel(self):
+        self.canvas.delete("sel")
+        if not self.sel:
+            return
+        h, w = self.img.shape[:2]
+        x1, y1, x2, y2 = self.sel
+        cx1, cy1 = self.ox + x1 * self.k, self.oy + y1 * self.k
+        cx2, cy2 = self.ox + x2 * self.k, self.oy + y2 * self.k
+        L, T = self.ox, self.oy
+        R, B = self.ox + w * self.k, self.oy + h * self.k
+        for box in ((L, T, R, cy1), (L, cy2, R, B), (L, cy1, cx1, cy2), (cx2, cy1, R, cy2)):
+            self.canvas.create_rectangle(*box, fill="#000000", stipple="gray50", outline="",
+                                         tags="sel")
+        self.canvas.create_rectangle(cx1, cy1, cx2, cy2, outline=App.ACCENT, width=2,
+                                     dash=(4, 3), tags="sel")
+
+    # ----- selecting -----
+    def _to_img(self, cx, cy):
+        if self.img is None:
+            return 0, 0
+        h, w = self.img.shape[:2]
+        x = min(w, max(0, round((cx - self.ox) / self.k)))
+        y = min(h, max(0, round((cy - self.oy) / self.k)))
+        return x, y
+
+    def _press(self, e):
+        if self.img is None:
+            return
+        self.drag0 = self._to_img(e.x, e.y)
+        self.sel = None
+        self._draw_sel()
+
+    def _motion(self, e):
+        if not self.drag0:
+            return
+        x, y = self._to_img(e.x, e.y)
+        x0, y0 = self.drag0
+        self.sel = (min(x0, x), min(y0, y), max(x0, x), max(y0, y))
+        self._draw_sel()
+        self._update_info()
+
+    def _release(self, _e):
+        self.drag0 = None
+        if self.sel and (self.sel[2] - self.sel[0] < 2 or self.sel[3] - self.sel[1] < 2):
+            self.sel = None
+        self._draw_sel()
+        self._update_info()
+
+    def _clear_sel(self):
+        self.sel = None
+        self._draw_sel()
+        self._update_info()
+
+    # ----- editing -----
+    def _push(self):
+        self.undo_stack.append((None if self.img is None else self.img.copy(), self.from_builtin))
+
+    def open_file(self):
+        """Open: pick a picture file; it replaces what is shown here (Undo brings it back)."""
+        path = filedialog.askopenfilename(
+            parent=self, title=f"Pick your picture for: {self.label}",
+            filetypes=[("Pictures", "*.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")])
+        self.lift()
+        if not path:
+            return
+        img = _read_image(path)
+        if img is None:
+            self._update_info("Could not read that picture.")
+            return
+        self._push()
+        self.img = img
+        self.from_builtin = False               # a picture from the user: already on their screen size
+        self.sel = None
+        self.redraw()
+        self._update_info()
+
+    def crop(self):
+        if self.img is None:
+            self._update_info("Press Open to pick a picture first.")
+            return
+        if not self.sel:
+            self._update_info("Drag on the picture to select an area first.")
+            return
+        x1, y1, x2, y2 = self.sel
+        self._push()
+        self.img = self.img[y1:y2, x1:x2].copy()
+        self.sel = None
+        self.redraw()
+        self._update_info()
+
+    def undo(self):
+        if not self.undo_stack:
+            return
+        self.img, self.from_builtin = self.undo_stack.pop()
+        self.sel = None
+        self.redraw()
+        self._update_info()
+
+    def reset_all(self):
+        if self.undo_stack:
+            self._push()
+            self.img = None if self.orig is None else self.orig.copy()
+            self.from_builtin = self.orig_builtin
+            self.sel = None
+            self.redraw()
+            self._update_info()
+
+    def _changed(self):
+        return bool(self.undo_stack)
+
+    # ----- leaving -----
+    def save(self):
+        img = self.img
+        if img is None:
+            self._update_info("Press Open to pick a picture first.")
+            return
+        if self.from_builtin:
+            # a built-in picture is 1080p; the user's own pictures are scaled with the screen when
+            # loaded, so scale it up first - it then matches exactly like the built-in one did
+            scale = _screen_scale()
+            if abs(scale - 1.0) > 0.01:
+                img = cv2.resize(img, None, fx=scale, fy=scale,
+                                 interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
+        if not save_override_image(img, self.filename):
+            self._update_info("Could not save the picture.")
+            return
+        try:
+            self.asset.edited(self.filename, self.label)
+        except tk.TclError:
+            pass
+        fade_close(self)
+
+    def close(self):
+        if self._changed() and not messagebox.askyesno(
+                "ymir", "Throw away your edits?", parent=self):
+            self.lift()
+            return
+        fade_close(self)
+
+
 class AssetOverrideWindow(tk.Toplevel):
     """Every picture the macro looks for, with a thumbnail and a Change button. A picture chosen
     here is saved into asset_override with the right name, so the macro uses it instead of the
@@ -6930,7 +12921,7 @@ class AssetOverrideWindow(tk.Toplevel):
 
     def __init__(self, settings_win):
         super().__init__(settings_win)
-        self.withdraw()
+        prepare_window(self)
         self.sw = settings_win
         self.thumbs = []                  # keep the PhotoImages alive
         self.testing = False              # the Test button: look for the pictures on screen, live
@@ -6940,6 +12931,9 @@ class AssetOverrideWindow(tk.Toplevel):
         self.test_stop = None
         self.test_job = None
         self.indicators = {}              # file name -> the little "Seen / Not seen" label
+        self.row_conf = {}                # file name -> (slider, update function) of the rows on screen
+        self.editor_win = None            # the picture editor (its own window)
+        self.names = all_picture_names()  # every picture with a Confidence slider
         self.title("ymir - fix image detection")
         try:
             self.iconbitmap(asset_path(ICON_FILE))
@@ -6948,7 +12942,7 @@ class AssetOverrideWindow(tk.Toplevel):
         self.configure(bg=App.BG)
         self.transient(settings_win)
         self.attributes("-topmost", True)
-        self.minsize(480, 320)
+        self.minsize(560, 360)
 
         # bottom bar first, so it always stays visible
         bottom = tk.Frame(self, bg=App.BG)
@@ -6962,16 +12956,30 @@ class AssetOverrideWindow(tk.Toplevel):
 
         tk.Label(self, text="Pictures the macro looks for", font=(App.FONT, 11, "bold"),
                  fg=App.TEXT, bg=App.BG, anchor="w").pack(side="top", fill="x", padx=18, pady=(14, 0))
-        tk.Label(self, text="Change = pick a file.  Paste = use the screenshot on your clipboard.",
-                 font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
-                 anchor="w").pack(side="top", fill="x", padx=18, pady=(0, 8))
+        tk.Label(self, text="Change = edit the picture (crop it, or open a file to use instead).  "
+                            "Paste = use the screenshot on your clipboard.",
+                 font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w", justify="left",
+                 wraplength=580).pack(side="top", fill="x", padx=18, pady=(0, 8))
+        # toggle: show the Confidence sliders (the values stay in use while they are hidden)
+        trow = tk.Frame(self, bg=App.BG)
+        trow.pack(side="top", fill="x", padx=18, pady=(0, 8))
+        self.v_show_conf = tk.BooleanVar(value=bool(settings.get("show_conf")))
+        tsw = ToggleSwitch(trow, self.v_show_conf, self.on_show_conf, parent_bg=App.BG)
+        tsw.pack(side="left")
+        tlbl = tk.Label(trow, text="Show confidence sliders", font=(App.FONT, 10), fg=App.TEXT,
+                        bg=App.BG, cursor="hand2")
+        tlbl.pack(side="left", padx=(10, 0))
+        tlbl.bind("<Button-1>", tsw.flip)
+        self._build_master()
 
-        # tabs: UI (everything but the loot) | Loot (the loot pictures)
+        # tabs: UI (everything but the loot) | Loot (the loot pictures) | Macros (pictures of custom macros)
         self.tab = "UI"
         tabs = tk.Frame(self, bg=App.BG)
         tabs.pack(side="top", fill="x", padx=18, pady=(0, 8))
+        self.tabs_frame = tabs
+        self._place_master()
         self.tab_btns = {}
-        for name in ("UI", "Loot"):
+        for name in ("UI", "Loot", "Macros"):
             lb = tk.Label(tabs, text=name, font=(App.FONT, 10, "bold"), padx=18, pady=5,
                           cursor="hand2")
             lb.pack(side="left", padx=(0, 6))
@@ -6997,12 +13005,127 @@ class AssetOverrideWindow(tk.Toplevel):
         self.refresh()
         self.update_idletasks()
         x, y = settings_win.winfo_x() + 30, settings_win.winfo_y() + 30
-        self.geometry(f"560x560+{x}+{y}")
+        self.geometry(f"640x640+{x}+{y}")
         style_title_bar(self, App.BG)
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
-        self.deiconify()
+        self.protocol("WM_DELETE_WINDOW", lambda: fade_close(self))
+        nav_attach(self, "images", settings_win.app)
+        reveal_window(self)
         self.lift()
         self.focus_force()
+
+    # ----- confidence sliders -----
+    def _build_master(self):
+        """The slider on top: moving it sets the confidence of EVERY picture to that value."""
+        box = tk.Frame(self, bg=App.CARD, highlightbackground=App.BORDER,
+                       highlightthickness=App.CARD_BW)
+        self.master_box = box                 # packed by _place_master() while the toggle is on
+        top = tk.Frame(box, bg=App.CARD)
+        top.pack(fill="x", padx=12, pady=(8, 0))
+        tk.Label(top, text="Confidence - all pictures", font=(App.FONT, 10, "bold"), fg=App.TEXT,
+                 bg=App.CARD, anchor="w").pack(side="left")
+        reset = tk.Label(top, text="Reset all", font=(App.FONT, 8), fg=App.SUB, bg=App.CARD,
+                         cursor="hand2")
+        reset.pack(side="right")
+        reset.bind("<Button-1>", lambda _e: self.reset_all_conf())
+        reset.bind("<Enter>", lambda _e: reset.configure(fg=App.TEXT))
+        reset.bind("<Leave>", lambda _e: reset.configure(fg=App.SUB))
+        row = tk.Frame(box, bg=App.CARD)
+        row.pack(fill="x", padx=12, pady=(2, 0))
+        self.master_val = tk.Label(row, text="", font=(App.FONT, 10, "bold"), fg=App.TEXT,
+                                   bg=App.CARD, width=6, anchor="e")
+        self.master_val.pack(side="right")
+        avg, _same = self._avg_conf()
+        self.master_slider = ConfSlider(row, avg, None, on_change=self._master_change,
+                                        on_release=self._master_release, bg=App.CARD)
+        self.master_slider.pack(side="left", fill="x", expand=True)
+        tk.Label(box, text="Higher = stricter (fewer false hits). Lower = the picture is found more "
+                           "easily. This one sets every picture to the same value; the tick on a "
+                           "slider marks its default (double-click a slider to go back to it).",
+                 font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, anchor="w", justify="left",
+                 wraplength=580).pack(fill="x", padx=12, pady=(0, 8))
+        self._update_master_label()
+
+    def _place_master(self):
+        """Show / hide the all-pictures slider according to the toggle."""
+        try:
+            if settings.get("show_conf"):
+                self.master_box.pack(side="top", fill="x", padx=18, pady=(0, 8),
+                                     before=self.tabs_frame)
+            else:
+                self.master_box.pack_forget()
+        except tk.TclError:
+            pass
+
+    def on_show_conf(self):
+        settings["show_conf"] = bool(self.v_show_conf.get())
+        save_stats()
+        self._place_master()
+        self.refresh()                        # the rows add / drop their sliders
+
+    def _avg_conf(self):
+        vals = [image_conf(n) for n in self.names] or [CUSTOM_IMG_THRESHOLD]
+        return sum(vals) / len(vals), (max(vals) - min(vals)) < 0.005
+
+    def _update_master_label(self, move=True):
+        avg, same = self._avg_conf()
+        self.master_val.configure(text=f"{avg:.2f}" if same else f"~{avg:.2f}")
+        if move:
+            self.master_slider.set(avg)
+
+    def _master_change(self, v):
+        for n in self.names:
+            set_image_conf(n, v)
+        for slider, upd in self.row_conf.values():
+            slider.set(v)
+            upd(v)
+        self.master_val.configure(text=f"{v:.2f}")
+
+    def _master_release(self, _v):
+        save_stats()
+        self._update_master_label()
+
+    def reset_all_conf(self):
+        settings["image_conf"] = {}
+        save_stats()
+        self.note.configure(text="Every picture is back on its default confidence.", fg="#34d399")
+        self.refresh()
+        self._update_master_label()
+
+    def _conf_row(self, parent, filename):
+        """The Confidence slider of one picture (under its row)."""
+        default = image_conf_default(filename)
+        conf = tk.Frame(parent, bg=App.CARD)
+        conf.pack(fill="x", padx=10, pady=(0, 8))
+        tk.Label(conf, text="Confidence", font=(App.FONT, 8), fg=App.SUB,
+                 bg=App.CARD).pack(side="left")
+        back = tk.Label(conf, text="", font=(App.FONT, 10), fg=App.SUB, bg=App.CARD,
+                        cursor="hand2", width=2)
+        back.pack(side="right")
+        val = tk.Label(conf, text="", font=(App.FONT, 9, "bold"), fg=App.TEXT, bg=App.CARD,
+                       width=5, anchor="e")
+        val.pack(side="right")
+
+        def upd(v):
+            val.configure(text=f"{v:.2f}")
+            back.configure(text="\u21ba" if abs(v - default) >= 0.005 else "")
+
+        def changed(v):
+            set_image_conf(filename, v)
+            upd(v)
+            self._update_master_label()
+
+        slider = ConfSlider(conf, image_conf(filename), default, on_change=changed,
+                            on_release=lambda _v: save_stats(), bg=App.CARD)
+        slider.pack(side="left", fill="x", expand=True, padx=8)
+        upd(image_conf(filename))
+        self.row_conf[filename] = (slider, upd)
+
+        def back_to_default(_e=None):
+            slider.set(default)
+            changed(default)
+            save_stats()
+        back.bind("<Button-1>", back_to_default)
+        return conf
 
     def _wheel(self, e):
         self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
@@ -7013,8 +13136,8 @@ class AssetOverrideWindow(tk.Toplevel):
             lb.configure(bg=App.ACCENT_BG if on else App.CARD,
                          fg="#ffffff" if on else App.SUB)
 
-    def set_tab(self, name):
-        if name == self.tab:
+    def set_tab(self, name, force=False):
+        if name == self.tab and not force:
             return
         self.tab = name
         self._style_tabs()
@@ -7046,19 +13169,52 @@ class AssetOverrideWindow(tk.Toplevel):
             child.destroy()
         self.thumbs = []
         self.indicators = {}
+        self.row_conf = {}
+        self.names = all_picture_names()
         self.test_dirty = True            # (a picture may have changed: the test loads them again)
-        for label, filename in ASSET_LIST:
-            if label.startswith("Loot:") == (self.tab == "Loot"):
-                self._row(label, filename)
+        if self.tab == "Macros":
+            self._macro_head()
+            pics = macro_picture_list()
+            for name, users in pics:
+                self._row(name, name, users=users)
+            if not pics:
+                tk.Label(self.inner, text="No macro pictures yet. Use 'find' / 'imgclick' in a custom "
+                                          "macro, or press Add picture.", font=(App.FONT, 9),
+                         fg=App.SUB, bg=App.BG, anchor="w", justify="left",
+                         wraplength=440).pack(fill="x", pady=(8, 0))
+        else:
+            for label, filename in ASSET_LIST:
+                if label.startswith("Loot:") == (self.tab == "Loot"):
+                    self._row(label, filename)
         self.update_idletasks()
         self.canvas.yview_moveto(top)
 
-    def _row(self, label, filename):
+    def _macro_head(self):
+        """Top of the Macros tab: what it is for + the buttons that add a new picture."""
+        head = tk.Frame(self.inner, bg=App.BG)
+        head.pack(fill="x", pady=(0, 4))
+        tk.Label(head, text="Pictures your custom macros look for (find / imgclick). They live in "
+                            "asset_override: send them along with the .ymir file, and whoever "
+                            "runs the macro sees them here.",
+                 font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w", justify="left",
+                 wraplength=440).pack(fill="x", pady=(0, 6))
+        btns = tk.Frame(head, bg=App.BG)
+        btns.pack(fill="x")
+        self.sw.flat_button(btns, "Add picture", self.add_image).pack(side="left")
+        self.sw.flat_button(btns, "Paste as new", self.paste_new_image).pack(side="left", padx=(6, 0))
+
+    def _row(self, label, filename, users=None):
+        """users = None for the macro's own pictures; a list (maybe empty) of macro names for a row
+        of the Macros tab."""
         photo, custom = self._thumb(filename)
+        in_macro_tab = users is not None
+        has_builtin = os.path.isfile(asset_path(filename))
         row = tk.Frame(self.inner, bg=App.CARD, highlightbackground=App.BORDER,
                        highlightthickness=App.CARD_BW)
         row.pack(fill="x", pady=3)
-        box = tk.Frame(row, bg=App.LOGBG, width=self.THUMB_W + 8, height=self.THUMB_H + 8)
+        top = tk.Frame(row, bg=App.CARD)
+        top.pack(fill="x")
+        box = tk.Frame(top, bg=App.LOGBG, width=self.THUMB_W + 8, height=self.THUMB_H + 8)
         box.pack(side="left", padx=8, pady=8)
         box.pack_propagate(False)
         if photo is not None:
@@ -7067,7 +13223,7 @@ class AssetOverrideWindow(tk.Toplevel):
         else:
             tk.Label(box, text="no picture", font=(App.FONT, 8), fg=App.SUB,
                      bg=App.LOGBG).pack(expand=True)
-        info = tk.Frame(row, bg=App.CARD)
+        info = tk.Frame(top, bg=App.CARD)
         info.pack(side="left", fill="x", expand=True, padx=(0, 6))
         title = tk.Frame(info, bg=App.CARD)
         title.pack(fill="x")
@@ -7078,9 +13234,19 @@ class AssetOverrideWindow(tk.Toplevel):
             ind.pack(side="left", padx=(10, 0))
             self.indicators[filename] = ind
             self._paint(filename, ind)
-        tk.Label(info, text="Your picture" if custom else "Built-in", font=(App.FONT, 8),
-                 fg=App.ACCENT if custom else App.SUB, bg=App.CARD, anchor="w").pack(fill="x")
-        btns = tk.Frame(row, bg=App.CARD)
+        if in_macro_tab:
+            state_txt = ("Your picture" if custom else "Built-in" if has_builtin
+                         else "Missing - add your picture")
+            if users:
+                state_txt += "  -  used by: " + ", ".join(users)
+            bad = not custom and not has_builtin
+            tk.Label(info, text=state_txt, font=(App.FONT, 8), wraplength=230, justify="left",
+                     fg="#f87171" if bad else App.ACCENT if custom else App.SUB,
+                     bg=App.CARD, anchor="w").pack(fill="x")
+        else:
+            tk.Label(info, text="Your picture" if custom else "Built-in", font=(App.FONT, 8),
+                     fg=App.ACCENT if custom else App.SUB, bg=App.CARD, anchor="w").pack(fill="x")
+        btns = tk.Frame(top, bg=App.CARD)
         btns.pack(side="right", padx=10)
         top_btns = tk.Frame(btns, bg=App.CARD)
         top_btns.pack()
@@ -7090,14 +13256,16 @@ class AssetOverrideWindow(tk.Toplevel):
                             lambda f=filename, l=label: self.paste(f, l)).pack(side="left",
                                                                                padx=(4, 0))
         if custom:
-            reset = tk.Label(btns, text="Reset", font=(App.FONT, 8), fg=App.SUB, bg=App.CARD,
-                             cursor="hand2")
+            reset = tk.Label(btns, text="Reset" if (has_builtin or not in_macro_tab) else "Remove",
+                             font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, cursor="hand2")
             reset.pack(pady=(4, 0))
             reset.bind("<Button-1>", lambda _e, f=filename, l=label: self.reset(f, l))
             reset.bind("<Enter>", lambda _e, w=reset: w.configure(fg=App.TEXT))
             reset.bind("<Leave>", lambda _e, w=reset: w.configure(fg=App.SUB))
-        for w in (row, info, box):
-            w.bind("<MouseWheel>", self._wheel)
+        conf = self._conf_row(row, filename) if settings.get("show_conf") else None
+        for w in (row, top, info, box, conf):
+            if w is not None:
+                w.bind("<MouseWheel>", self._wheel)
 
     # ----- Test: is the picture on the screen right now? -----
     def _paint(self, filename, lbl):
@@ -7219,18 +13387,30 @@ class AssetOverrideWindow(tk.Toplevel):
         super().destroy()
 
     def change(self, filename, label):
-        # the dialog is owned by this (always-on-top) window, so it opens above every macro window
-        path = filedialog.askopenfilename(
-            parent=self, title=f"Pick your picture for: {label}",
-            filetypes=[("Pictures", "*.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")])
-        self.lift()
-        if not path:
-            return
-        if import_override_picture(path, filename):
-            self.note.configure(text=f"{label}: your picture is saved.", fg="#34d399")
-            self.refresh()
-        else:
-            self.note.configure(text="Could not read that picture.", fg="#f87171")
+        """Change = edit the picture in its own window (a built-in one is copied into asset_override
+        when saved). Not part of 'Less windows': it never replaces this window."""
+        win = self.editor_win
+        try:
+            if win is not None and win.winfo_exists():
+                win.lift()
+                win.focus_force()
+                self.note.configure(text="Finish or close the open picture editor first.",
+                                    fg="#f87171")
+                return
+        except tk.TclError:
+            pass
+        mine = override_path(filename)
+        built_in = asset_path(filename)
+        path = mine or (built_in if os.path.isfile(built_in) else None)
+        img = _read_image(path) if path else None        # None: nothing yet, the editor has Open
+        if self.testing:                  # the editor shows the picture: it would match itself
+            self.stop_test()
+        self.editor_win = ImageEditorWindow(self, filename, label, img, from_builtin=not mine)
+
+    def edited(self, filename, label):
+        """The editor saved a picture."""
+        self.note.configure(text=f"{label}: your edited picture is saved.", fg="#34d399")
+        self.refresh()
 
     def paste(self, filename, label):
         """Use the screenshot on the clipboard (Win+Shift+S, then Paste)."""
@@ -7244,9 +13424,67 @@ class AssetOverrideWindow(tk.Toplevel):
         else:
             self.note.configure(text="Could not save the picture.", fg="#f87171")
 
+    def _ask_image_name(self, default):
+        """Ask what a new macro picture is called (the name a script uses: find NAME). None = cancelled."""
+        raw = simpledialog.askstring("ymir", "Name of this picture (your macro uses it like: "
+                                             "find NAME).", initialvalue=default, parent=self)
+        self.lift()
+        if not raw:
+            return None
+        name = safe_image_name(raw)
+        if not name:
+            self.note.configure(text="That is not a usable name.", fg="#f87171")
+            return None
+        if name in {f for _l, f in ASSET_LIST}:
+            self.note.configure(text=f"{name} is one of the macro's own pictures - pick another name.",
+                                fg="#f87171")
+            return None
+        if override_path(name) and not messagebox.askyesno(
+                "ymir", f"{name} already exists. Replace it?", parent=self):
+            self.lift()
+            return None
+        self.lift()
+        return name
+
+    def add_image(self):
+        """Macros tab > Add picture: pick a file, name it, it is saved into asset_override."""
+        path = filedialog.askopenfilename(
+            parent=self, title="Pick a picture for your macro",
+            filetypes=[("Pictures", "*.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")])
+        self.lift()
+        if not path:
+            return
+        name = self._ask_image_name(safe_image_name(os.path.basename(path)) or "picture.png")
+        if not name:
+            return
+        if import_override_picture(path, name):
+            self.note.configure(text=f"{name} added - use it as: find {name}", fg="#34d399")
+            self.refresh()
+        else:
+            self.note.configure(text="Could not read that picture.", fg="#f87171")
+
+    def paste_new_image(self):
+        """Macros tab > Paste as new: the screenshot on the clipboard becomes a new macro picture."""
+        img = clipboard_image()
+        if img is None:
+            self.note.configure(text="No screenshot on the clipboard. Take one first "
+                                     "(Win+Shift+S), then press Paste as new.", fg="#f87171")
+            return
+        name = self._ask_image_name("picture.png")
+        if not name:
+            return
+        if save_override_image(img, name):
+            self.note.configure(text=f"{name} added - use it as: find {name}", fg="#34d399")
+            self.refresh()
+        else:
+            self.note.configure(text="Could not save the picture.", fg="#f87171")
+
     def reset(self, filename, label):
         if remove_override_picture(filename):
-            self.note.configure(text=f"{label}: back to the built-in picture.", fg="#34d399")
+            if os.path.isfile(asset_path(filename)) or not self.tab == "Macros":
+                self.note.configure(text=f"{label}: back to the built-in picture.", fg="#34d399")
+            else:
+                self.note.configure(text=f"{label}: picture removed.", fg="#34d399")
             self.refresh()
         else:
             self.note.configure(text="Could not remove your picture.", fg="#f87171")
@@ -7259,7 +13497,7 @@ class ChangelogWindow(tk.Toplevel):
 
     def __init__(self, app):
         super().__init__(app.root)
-        self.withdraw()
+        prepare_window(self)
         self.title("ymir - changelog")
         try:
             self.iconbitmap(asset_path(ICON_FILE))
@@ -7269,6 +13507,7 @@ class ChangelogWindow(tk.Toplevel):
         self.transient(app.root)
         self.attributes("-topmost", True)
         self.minsize(380, 300)
+        self.protocol("WM_DELETE_WINDOW", lambda: fade_close(self))
 
         tk.Label(self, text="Changelog", font=(App.FONT, 13, "bold"), fg=App.TEXT, bg=App.BG,
                  anchor="w").pack(side="top", fill="x", padx=18, pady=(14, 8))
@@ -7297,7 +13536,8 @@ class ChangelogWindow(tk.Toplevel):
         x, y = app.root.winfo_x() + 30, app.root.winfo_y() + 30
         self.geometry(f"520x560+{x}+{y}")
         style_title_bar(self, App.BG)
-        self.deiconify()
+        nav_attach(self, "changelog", app)
+        reveal_window(self)
         self.lift()
         self.focus_force()
 
@@ -7365,9 +13605,14 @@ def apply_theme(name):
 
 
 def main():
+    offer_backup_restore()  # a backup that differs from the files in use: overwrite them?
     load_stats()          # stats + settings (saved keybinds, webhook, family)
-    load_timings()        # config.json: the timings changed in Edit configs
+    load_timings()        # config.json: the timings changed in Edit configs + every coordinate
+    validate_reconnect_flags()
+    save_backups(only_missing=True)     # first run with backups: make the first copy now
+    atexit.register(save_backups)       # ... and again whenever the macro ends
     ensure_override_dir() # Documents\\Ymir Macro\\asset_override: users drop their own pictures here
+    register_ymir_file_type()   # Windows: the lambda icon on .ymir files (no admin needed)
     apply_settings()
     register_hotkeys()
     bot_restart()         # Discord bot mode: start listening for !commands
