@@ -39,9 +39,6 @@ Made with love and passion. Watch the Explanation [here](https://www.youtube.com
 ### Supports various themes
 ![image](documentation/themes.png)
 
-### Adapts to different types of playstyles
-![image](documentation/abilities.png)
-
 ## Builds/layout (Important)
 
 Every build has a full guide in the [`guides`](guides) folder, and the same guides open inside ymir from the **Guide** button.
