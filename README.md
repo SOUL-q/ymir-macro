@@ -60,6 +60,7 @@ Every build has a full guide in the [`guides`](guides) folder, and the same guid
 - Dont unlock skill tree for `Fritz`
 - Use cloak artifact
 - Apotheosis and Afterimages helps
+- Full details in [build_universal.md](guides/build_universal.md)
 
 ### Blood awakening:
 ![image](documentation/layout_blood.png)
@@ -67,6 +68,7 @@ Every build has a full guide in the [`guides`](guides) folder, and the same guid
 - Not a lot of requirements for it but try to avoid using `Fritz`/`Yeager`.
 - Use your best Shifter Build for colossal titan. Avoid Tatsujin/Flashsteps/Wings of freedom
 - If you use wings of freedom select that in config
+- Full details in [build_blood.md](guides/build_blood.md)
 
 ### Shiki:
 ![image](documentation/layout_shiki.png)
@@ -76,8 +78,10 @@ Every build has a full guide in the [`guides`](guides) folder, and the same guid
 - Recommended to use cloak (not scorched cloak)
 - in config select Shiki on both Movement and Abilities
 - Recommended to use Afterimages
+- Full details in [build_Shiki.md](guides/build_shiki.md)
 
 ### Female Raid:
+![image](documentation/layout_female.png)
 - `Fritz` family, skill tree right - right - left, with Capstone - Capstone - no Capstone
 - Perks (all required): Stormwrath, Avatar of Ymir, 15th Commander, Immortal, Adaptation, Font of Inspiration
 - Artifacts: `Colossal Scars` and `Scorched Cloak`, both with `Shifter Dmg%`
@@ -85,6 +89,7 @@ Every build has a full guide in the [`guides`](guides) folder, and the same guid
 - Full details in [build_female.md](guides/build_female.md)
 
 ### Colossal Raid:
+![image](documentation/layout_colossal.png)
 - `Fritz` family, skill tree right - left - left, with Capstone - Capstone - no Capstone
 - Serum: Beast. Vessel: Impure Saviour (required)
 - Perks (all required): Stormwrath, Flame Rhapsody (Legendary), 15th Commander, Immortal, Font of Vitality > Adaptation, Font of Inspiration
