@@ -5,7 +5,7 @@ Made with love and passion. Watch the Explanation [here](https://www.youtube.com
 
 [![YouTube](https://img.shields.io/badge/YouTube-Subscribe-FF0000?logo=youtube&logoColor=white)](https://www.youtube.com/@SOULisCOOL1)
 [![Support me on Patreon](https://img.shields.io/badge/Patreon-Support%20SOULvoid-f96854?logo=patreon&logoColor=white)](https://www.patreon.com/cw/SOULvoid)
-
+[![Discord](https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/ymirhub)
 ## Features
 
 ### Macro
