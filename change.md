@@ -1,6 +1,82 @@
 # Changelog
 
-## Latest (v1.4.1)
+## v1.6.1
+
+- Fixed version manager (will be in effect for all future versions)
+
+## v1.5.5 ~ v1.6.0
+
+- Fixed rejoining in VIP servers.
+- Added the Colossal Raid macro with rejoin compatibility.
+- Made minor fixes to the Universal config.
+- Added a confidence slider for every image.
+
+### Confidence Slider
+- Determines the minimum similarity percentage required for an image to be detected.
+- Examples:
+  - **Confidence = 1.0:** The image must match exactly, pixel by pixel.
+  - **Confidence = 0.85:** The image must be at least 85% similar.
+  - **Confidence = 0.45:** The image only needs to be 45% similar, which may result in false positives (e.g., a slightly yellow image could be mistakenly detected as a yellow UI button).
+- This feature provides users with greater control over image detection accuracy.
+
+- Added a cropping tool to the Fix Image Detection window, allowing users to crop existing screenshots instead of having to retake them multiple times.
+- Fixed several UI bugs.
+- Added UI support for macOS and Linux (hopefully!).
+
+
+## v1.5.4
+- Improved the UI, Optional option to have less windows pop up
+- Added auto equip modifiers for rejoin feature
+- Added option to join VIP server when rejoining
+
+## v1.5.5 ~ v1.5.6
+
+- Fixed rejoining in VIP servers.
+- Added the Colossal Raid macro with rejoin compatibility.
+- Made minor fixes to the Universal config.
+- Added a confidence slider for every image.
+
+### Confidence Slider
+- Determines the minimum similarity percentage required for an image to be detected.
+- Examples:
+  - **Confidence = 1.0:** The image must match exactly, pixel by pixel.
+  - **Confidence = 0.85:** The image must be at least 85% similar.
+  - **Confidence = 0.45:** The image only needs to be 45% similar, which may result in false positives (e.g., a slightly yellow image could be mistakenly detected as a yellow UI button).
+- This feature provides users with greater control over image detection accuracy.
+
+- Added a cropping tool to the Fix Image Detection window, allowing users to crop existing screenshots instead of having to retake them multiple times.
+- Fixed several UI bugs.
+- Added UI support for macOS and Linux (hopefully!).
+
+
+## v1.5.4
+- Improved the UI, Optional option to have less windows pop up
+- Added auto equip modifiers for rejoin feature
+- Added option to join VIP server when rejoining
+
+## Latest (v1.4.6)
+- Fixed universal config again.
+- Added discord option option so you can use commands
+- The bot commands are `!screenshot` `!start` `!stop` `!pause`
+- Hopefully fixed virus detection(?)
+
+## v1.4.5
+- Brought back the legacy UI
+- Added option to change the UI to a small top UI
+- Improved the GUI slightly
+
+## v1.4.4
+- Added Improved discord webhook
+- Special thanks to Hemo for helping with this 
+
+## v1.4.3 Hotfix
+- Changed the exe builder to avoid false positive virus detections
+
+## v1.4.2 Hotfix
+- Fixed blood awakening macro
+- Added a fix for those who have issues with shift lock at start
+
+## v1.4.1
 - Improved and fixed every configs
 - Added Discord server
 - Added Guides section
