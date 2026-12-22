@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="image/ymir_logo_app.png" alt="ymir logo" width="180">
+<img src="image/ymir_logo_app.png" alt="ymir logo" width="380">
 
 **A macro maker and player with scripts, drag-together blocks, picture detection and Discord alerts.**
 
