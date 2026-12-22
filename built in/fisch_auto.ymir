@@ -1,9 +1,11 @@
 name: Fisch Auto
 tag: fisch
-# Rod equipped, UI navigation on (press \ once), Roblox fullscreen
-mousedown
-wait 1
-mouseup
-wait 1
-reel wait=25 shake=0.035
+# Rod in slot 1, UI navigation on (press \ once), Roblox fullscreen
+initial
+    press 2
+    wait 0.3
+    press 1
+    wait 0.5
+end
+reel cast=1 wait=25 shake=0.035
 wait 1.5

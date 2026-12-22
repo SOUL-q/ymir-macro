@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="images/ymir_logo_app.png" alt="ymir logo" width="180">
+<img src="image/ymir_logo_app.png" alt="ymir logo" width="180">
 
 # ymir
 
@@ -18,9 +18,9 @@
 
 | Guide | What's inside |
 |---|---|
-| [Block guide](guide/syntax_blocks.md) | Building macros with blocks |
-| [Script guide](guide/syntax_script.md) | Every script command |
-| [Discord guide](guide/webhook.md) | Webhook and bot setup |
+| [Block guide](guides/syntax_blocks.md) | Building macros with blocks |
+| [Script guide](guides/syntax_script.md) | Every script command |
+| [Discord guide](guides/webhook.md) | Webhook and bot setup |
 
 ## ✨ Features
 
@@ -39,7 +39,7 @@
 
 ### Windows (.exe)
 
-1. Download the latest `.exe` from [Releases](https://github.com/SOUL-q/ymir/releases/latest).
+1. Download the latest `.exe` from [Releases](https://github.com/SOUL-q/ymir-macro/releases/latest).
 2. Run it.
 3. Press **+** to make or add a macro.
 4. Press **F8** to start it.
@@ -47,8 +47,8 @@
 ### From source
 
 ```bash
-git clone https://github.com/SOUL-q/ymir.git
-cd ymir
+git clone https://github.com/SOUL-q/ymir-macro.git
+cd ymir-macro
 pip install opencv-python numpy mss keyboard pydirectinput
 python main.py
 ```
@@ -141,7 +141,7 @@ also 1                 # starts 1 second later
 end
 ```
 
-See the [script guide](guide/syntax_script.md) for more.
+See the [script guide](guides/syntax_script.md) for more.
 
 ## 🧩 Blocks
 
@@ -159,7 +159,7 @@ The block editor lets you build the same macros without typing commands. Press *
 
 An imported recording can stay as one **REC block** or be converted into separate blocks that you can edit.
 
-See the [block guide](guide/syntax_blocks.md) for more.
+See the [block guide](guides/syntax_blocks.md) for more.
 
 ## 🎣 Fisch mode
 
@@ -215,7 +215,7 @@ With a bot, you can also control the macro from your channel:
 
 Only the user IDs you enter in Settings can use commands. The bot needs **Message Content Intent** turned on. Never share your webhook URL or bot token.
 
-Full steps are in the [Discord guide](guide/webhook.md).
+Full steps are in the [Discord guide](guides/webhook.md).
 
 ## 📁 Your files
 
