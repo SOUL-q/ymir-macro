@@ -2,8 +2,6 @@
 
 <img src="image/ymir_logo_app.png" alt="ymir logo" width="180">
 
-# ymir
-
 **A macro maker and player with scripts, drag-together blocks, picture detection and Discord alerts.**
 
 [![YouTube](https://img.shields.io/badge/YouTube-SOULisCOOL1-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@SOULisCOOL1)
