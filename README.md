@@ -184,7 +184,24 @@ reel wait=30 tol=25 shake=0 cast=0
 
 `fish=` and `bar=` set the colours to look for, as `#rrggbb` (separate several with commas).
 
-On Windows, ymir also reads the catch message, logs the fish, weight and rarity, and posts it to your Discord webhook if one is set.
+On Windows, ymir also reads the catch message, logs the fish, weight and rarity, and posts it to Discord if a webhook or bot is set up.
+
+### Fisch report
+
+With a Fisch macro selected on Windows, the stats graph becomes a Fisch report:
+
+<div align="center">
+<img src="guides/images/example_graph.png" alt="Example Fisch report with catch rate, rarity charts, best catches and relics" width="720">
+</div>
+
+*Example graph with made-up catches.*
+
+- Fish caught, fish per hour, catch rate and catches that are Mythical or better
+- Catches over time and the share of each rarity, up to Divine Secret
+- The best catches of the period and totals for the session
+- A Relics panel with a count for each kind, once you've caught one
+
+Every catch is saved to `fisch_catches.json` with its time, fish, weight, rarity, mutation, size, traits, text colour and level (if read). **Reset** clears this file, including the relic counts.
 
 See [credits](credit.md) for the projects this mode draws on.
 
@@ -202,7 +219,7 @@ Set this up in **Settings > Discord**, using either a webhook or a bot. You can 
 
 - a message after each run or when an error happens
 - an optional ping
-- a stats graph every 1 to 24 hours
+- a stats graph every 1 to 24 hours, counted from when the macro starts or sent **On the clock** (on full hours)
 - embeds made with the Embed builder
 
 With a bot, you can also control the macro from your channel:
@@ -210,6 +227,8 @@ With a bot, you can also control the macro from your channel:
 ```
 !start  !pause  !resume  !stop  !screenshot  !stats  !status  !help
 ```
+
+With a bot, you can also set an optional **Graph channel ID**. Stats graphs are then posted only in that channel, while other messages and commands stay in the main one. The bot needs View Channel, Send Messages, Attach Files and Embed Links there.
 
 Only the user IDs you enter in Settings can use commands. The bot needs **Message Content Intent** turned on. Never share your webhook URL or bot token.
 
@@ -224,6 +243,8 @@ Everything is saved in `Documents/ymir`.
 | `Custom-Macros` | Your `.ymir` macros |
 | `Recordings` | Your `.rec` files |
 | `asset_override` | Your pictures |
+
+Fisch mode also keeps `fisch_catches.json` there.
 
 ## ⚠️ Use responsibly
 

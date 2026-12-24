@@ -1,5 +1,25 @@
 # Changelog
 
+## v2.2.2
+
+### Base Macro
+- Added Schedule block and Improved the UI
+- The UI now scales with your resolution
+- Improved previous blocks logic and UI
+- Fixed built-in configs not working
+- Built-in configs can now be edited (saved as a new config)
+
+### Fisch mode
+- Improved the Graphs and rarity detection for webhooks
+- Added auto detect for region/reel bar
+- Added Pinion's Aria rod type : Even does the minigame
+- Every catch is saved with its details to `fisch_catches.json` (Reset clears it, relic counts included)
+- The report shows "Mythical or better" instead of total weight
+
+### Discord
+- Optional graph channel for bots: stats graphs are posted only there
+- New "On the clock" option: send stats graphs on full hours instead of counting from the start
+
 ## v2.2.1
 
 ### Fisch mode

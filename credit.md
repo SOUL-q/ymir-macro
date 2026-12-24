@@ -9,6 +9,7 @@ https://www.youtube.com/@SOULisCOOL1
 ## Helping with the Fisch macro
 - .7ith. (oreo) for the main idea
 - FreakyJuice for providing their account 
+- Hamustra for helping me progress in the game
 
 ## Inspired by Yato macro (DeepFish)
 Parts of ymir's Fisch mode are adapted from DeepFish BETA, Copyright (c) 2026 Yato:

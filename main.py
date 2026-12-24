@@ -170,7 +170,7 @@ if IS_WIN:
     pydirectinput.moveTo = _moveTo
 
 # ----------------------------- SETTINGS ---------------------------------
-VERSION = "v2.2.1"             # release version tag (shown in the footer)
+VERSION = "v2.2.2"             # release version tag (shown in the footer)
 
 # --- Update checker (footer > Updates) ---
 UPDATE_REPO = "SOUL-q/ymir-macro"   # GitHub "owner/repo" (public) the releases are read from
@@ -223,7 +223,30 @@ def step_names():
 
 
 _macro_steps = []     # names of the 'step' blocks of the running macro
-loot_items = {}       # name -> [amount, picture file or "", kind]
+STAT_NAMES = {"runs": "Runs", "errors": "Errors"}
+stat_names = dict(STAT_NAMES)   # what the running macro calls the two counters
+loot_store = {}       # config -> {name: [amount, picture file or "", kind]}, saved with the stats
+config_names = {}     # config -> what its Rename blocks called Runs / Errors
+run_config = ""       # the config of the macro that is running / ran last
+
+
+def loot_of(config):
+    return loot_store.setdefault(config, {})
+
+
+def use_config_names(config):
+    stat_names.update(STAT_NAMES)
+    stat_names.update(config_names.get(config, {}))
+
+
+def move_config_data(old, new=None):
+    """A config was renamed (new) or deleted (None): its loot and counter names go with it."""
+    for table in (loot_store, config_names):
+        data = table.pop(old, None)
+        if new and data is not None:
+            table[new] = data
+
+
 # The two kinds of loot (rename them here - the words are what you type in a script):
 #   main  -> shown as a counter (picture, number, name) on the stats card
 #   extra -> folded away under the stats card's "Details" button
@@ -415,6 +438,105 @@ if IS_WIN:
 
 pydirectinput.PAUSE = 0.0
 pydirectinput.FAILSAFE = True
+
+
+UI_SCALE = 1.0    # GUI size compared to 1080p (worked out once, when the macro starts)
+
+
+def S(v):
+    """A size designed for 1080p, in pixels on this screen."""
+    return round(v * UI_SCALE)
+
+
+def unS(v):
+    return v / UI_SCALE
+
+
+def icon_scale(widget):
+    dpi = widget.winfo_fpixels("1i") / 96
+    return max(1.0, dpi) if UI_SCALE == 1.0 else dpi
+
+
+def apply_ui_scale(root):
+    """Fonts are in points, so one Tk setting resizes all of them. 1080p is left untouched."""
+    if UI_SCALE != 1.0:
+        root.tk.call("tk", "scaling", UI_SCALE * 96 / 72)
+
+
+class ScaledCanvas(tk.Canvas):
+    """A canvas that is drawn in 1080p pixels and shown at UI_SCALE."""
+
+    def __init__(self, parent, **kw):
+        super().__init__(parent, **self._size(kw))
+
+    def _size(self, kw):
+        for key in ("width", "height"):
+            if key in kw:
+                kw[key] = S(float(kw[key]))
+        if isinstance(kw.get("scrollregion"), (tuple, list)):
+            kw["scrollregion"] = tuple(S(v) for v in kw["scrollregion"])
+        return kw
+
+    def configure(self, cnf=None, **kw):
+        if isinstance(cnf, str):
+            return super().configure(cnf)
+        return super().configure(**self._size({**(cnf or {}), **kw}))
+
+    config = configure
+
+    def _points(self, args):
+        flat = []
+        for a in args:
+            flat += self._points(a) if isinstance(a, (tuple, list)) else [a * UI_SCALE]
+        return flat
+
+    def _create(self, kind, args, kw):
+        if args and isinstance(args[-1], dict):
+            args, kw = args[:-1], {**args[-1], **kw}
+        if "width" in kw:
+            kw["width"] = kw["width"] * UI_SCALE
+        if "height" in kw:
+            kw["height"] = kw["height"] * UI_SCALE
+        return super()._create(kind, self._points(args), kw)
+
+    def coords(self, item, *args):
+        if args:
+            return super().coords(item, *self._points(args))
+        return [unS(v) for v in super().coords(item)]
+
+    def itemconfigure(self, item, cnf=None, **kw):
+        for key in ("width", "height"):
+            if key in kw:
+                kw[key] = kw[key] * UI_SCALE
+        return super().itemconfigure(item, cnf, **kw)
+
+    itemconfig = itemconfigure
+
+    def move(self, item, dx, dy):
+        super().move(item, dx * UI_SCALE, dy * UI_SCALE)
+
+    def bbox(self, *items):
+        box = super().bbox(*items)
+        return box and tuple(unS(v) for v in box)
+
+    def winfo_width(self):
+        return round(unS(super().winfo_width()))
+
+    def winfo_height(self):
+        return round(unS(super().winfo_height()))
+
+    def bind(self, sequence=None, func=None, add=None):
+        if not callable(func):
+            return super().bind(sequence, func, add)
+
+        def scaled(e):
+            for name in ("x", "y", "width", "height"):
+                v = getattr(e, name, None)
+                if isinstance(v, int):
+                    setattr(e, name, round(unS(v)))
+            return func(e)
+
+        return super().bind(sequence, scaled, add)
 
 
 def app_dir():
@@ -638,16 +760,19 @@ HOTKEY_BINDS = {
 BIND_LABELS = {k: v[0] for k, v in HOTKEY_BINDS.items()}
 DEFAULT_KEYBINDS = {k: v[1] for k, v in HOTKEY_BINDS.items()}
 DEFAULT_WEBHOOK = {
+    "enabled": True,        # False = send nothing and ignore bot !commands (details are kept)
     "url": "",              # empty = Discord is off
     "mention": False,       # ping the user in error messages
     "user_id": "",          # the Discord user ID that gets pinged
     "hourly_graph": False,  # send a stats graph every graph_hours hours
     "graph_hours": 1,       # that interval, in hours
+    "graph_on_clock": False,  # True = send on the clock (14:00, 15:00) instead of counting from the start
     "notify_run": True,     # post a message after every finished run of the macro
     "notify_error": True,   # message when the macro hits an error
     "use_bot": False,       # True = send with a Discord bot (and obey its !commands) instead of the webhook
     "bot_token": "",        # the bot's token
     "channel_id": "",       # the channel the bot posts in and listens to
+    "graph_channel_id": "", # optional, bot only: stats graphs go to this channel instead
 }
 LOOP_MODES = ("forever", "times", "once")
 DEFAULT_LOOP = {"mode": "forever", "times": 1, "delay": DEFAULT_LOOP_DELAY}
@@ -673,6 +798,7 @@ settings = {
     "rec_countdown": True,  # Record window > Countdown: wait 5 s (with an on-screen countdown) before recording
     "show_conf": False,     # Fix image detection: show the Confidence sliders
     "debug": False,         # Settings > Macros > Show overlay: outline every picture the macro finds, with its score
+    "capture_fps": 0,       # Settings > Macros > Overlay: reel screenshots per second (0 = no limit)
     "image_conf": {},       # {picture file name: confidence} (only the sliders that were moved)
     "monitor": 1,           # Settings > Keybinds > Monitor: 1 = first monitor, 2 = second, ...
     "window": None,         # {"x", "y", "w", "h"} of the main window (None = never moved/resized)
@@ -704,6 +830,8 @@ def load_settings(saved):
     """Merge the "settings" part of the json into the defaults (bad values are ignored)."""
     if not isinstance(saved, dict):
         return
+    if isinstance(saved.get("ui_scale"), (int, float)):
+        settings["ui_scale"] = saved["ui_scale"]
     kb = saved.get("keybinds")
     if isinstance(kb, dict):
         merged = dict(DEFAULT_KEYBINDS)
@@ -755,6 +883,8 @@ def load_settings(saved):
         settings["show_conf"] = saved["show_conf"]
     if isinstance(saved.get("debug"), bool):
         settings["debug"] = saved["debug"]
+    if saved.get("capture_fps") in (0, 30, 60, 120):
+        settings["capture_fps"] = int(saved["capture_fps"])
     ic = saved.get("image_conf")
     if isinstance(ic, dict):
         settings["image_conf"] = {str(k): round(float(min(IMAGE_CONF_MAX, max(IMAGE_CONF_MIN, v))), 2)
@@ -913,7 +1043,7 @@ MACRO_TYPE_ALIASES = {"loop": "forever", "repeat": "forever", "infinite": "forev
                       "mission": "forever", "missions": "forever", "raid": "forever", "raids": "forever",
                       "single": "once", "one": "once", "one-shot": "once", "oneshot": "once", "1": "once"}
 # functions a macro can call (with or without the brackets):  stop()
-MACRO_FUNCS = ("stop",)
+MACRO_FUNCS = ("stop", "addrun", "adderror", "resettime")
 MACRO_CALL_RE = re.compile(r"^([A-Za-z_]+)\s*\(\s*\)$")
 DEFAULT_MACRO_TYPE = "forever"             # a macro without a type: line repeats
 MACRO_MAX_SECONDS = 3600.0
@@ -1005,7 +1135,7 @@ def is_custom(key):
 
 
 def is_builtin(key):
-    """A macro shipped with the app (the "built in" folder): it can be run, not changed."""
+    """A macro shipped with the app (the "built in" folder). Editing it saves a copy."""
     return is_custom(key) and key.startswith(CUSTOM_PREFIX + BUILTIN_MARK)
 
 
@@ -1548,13 +1678,13 @@ def macro_node_images(nodes):
                 walk(n[2])
             if n[0] == "loot" and n[3]:
                 out.add(n[3])
-            if n[0] == "imgclick":
+            if n[0] in ("imgclick", "waitgone"):
                 out.add(n[1])
             elif n[0] == "if":
                 conds(n[1])
                 walk(n[2])
                 walk(n[3])
-            elif n[0] in ("repeat", "initial"):
+            elif n[0] in ("repeat", "initial", "schedule"):
                 walk(n[2])
             elif n[0] == "listen":
                 conds(n[1])
@@ -1759,6 +1889,14 @@ def _parse_macro_command(cmd, args, line):
                "strafe", "strafefor", "dashfor", "lookdown"):
         raise MacroSyntaxError(f"'{cmd}' was a game-specific command of ymir v1 and no longer exists - "
                                "use press / spam / hold / wait / moverel / imgclick instead")
+    if cmd == "waitgone":
+        _macro_args(cmd, args, 1, 1, "waitgone IMAGE.png")
+        img = normalize_image_name(args[0])
+        if img is None:
+            raise MacroSyntaxError(f"'{args[0]}' is not a picture file name")
+        return (cmd, img)
+    if cmd == "discordgraph":
+        return (cmd, line.split(None, 1)[1].strip() if args else "Stats report")
     if cmd == "find":
         raise MacroSyntaxError("'find' only works inside a condition, like:  if find button.png")
     if cmd in ("action", "loot"):
@@ -1774,7 +1912,7 @@ def _parse_macro_command(cmd, args, line):
         if kind not in LOOT_KINDS:
             raise MacroSyntaxError(f"the loot type is '{' or '.join(LOOT_KINDS)}', not '{parts[3]}'")
         return (cmd, parts[0], amount, normalize_image_name(parts[2]) if parts[2] else "", kind)
-    if cmd in ("log", "status"):
+    if cmd in ("log", "status", "runsname", "errorsname"):
         text = line.split(None, 1)[1] if len(args) else ""
         return (cmd, text)
     if cmd in ("discord", "discordshot", "discordembed"):
@@ -1983,6 +2121,226 @@ def _reel_read(img, fish, bars, tol):
     return float(np.median(f)) if thin else None, (run[0] + run[-1]) / 2.0, run[-1] - run[0] + 1
 
 
+def _aria_fish(mid):
+    """x of Pinion's Aria's marker: the thin upright strip whose colour changes most from top to
+    bottom. Other things that change (edges, notes, sparkles) no longer hide it."""
+    third = max(1, mid.shape[0] // 3)       # cyan on top, purple below: red rises going down
+    change = mid[-third:, :, 2].mean(axis=0) - mid[:third, :, 2].mean(axis=0)
+    cols = np.flatnonzero((change >= 12) & (mid.max(axis=2).mean(axis=0) >= 120))
+    if not len(cols):
+        return None
+    widest = max(24, mid.shape[1] * 0.03)
+    runs = [r for r in np.split(cols, np.flatnonzero(np.diff(cols) > 3) + 1)
+            if 2 <= r[-1] - r[0] + 1 <= widest]
+    if not runs:
+        return None
+    return float(np.median(max(runs, key=lambda r: change[r].mean())))
+
+
+def _reel_read_crystal(img):
+    """_reel_read for the rod with the glowing pastel bar. Its colours are a gradient, so go by
+    brightness (bar) and by the top-to-bottom colour change of the thin fish marker."""
+    h, w = img.shape[:2]
+    mid = img[h // 4:max(h // 4 + 2, h - h // 4)].astype(np.int16)     # skip the edges of the track
+    glow = (mid.max(axis=2) >= 238).mean(axis=0) >= 0.7
+    fish_x = _aria_fish(mid)
+    b = np.flatnonzero(glow)
+    if not len(b):
+        return None
+    runs = np.split(b, np.flatnonzero(np.diff(b) > max(4, w // 50) + 1) + 1)
+    run = max(runs, key=len)
+    if not w * 0.08 <= run[-1] - run[0] + 1 <= w * 0.95:
+        return None
+    return fish_x, (run[0] + run[-1]) / 2.0, run[-1] - run[0] + 1
+
+
+ARIA = "Pinion's Aria"
+
+
+def note_zone(area):
+    """The part of the screen above the reel region where Pinion's Aria drops its notes (in %)."""
+    x, y, w, h = area
+    top = max(5.0, y - 55.0)
+    return (x, top, w, max(1.0, y - 0.5 - top))
+
+
+def _find_notes(img):
+    """(centre x, centre y, width, height) of every glowing pastel note in the picture (BGR)."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (98, 25, 200), (160, 150, 255))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    n, _labels, stats, _c = cv2.connectedComponentsWithStats(mask)
+    W = img.shape[1]
+    out = []
+    for x, y, w, h, area in stats[1:n]:
+        if W * 0.025 <= h <= W * 0.14 and W * 0.015 <= w <= W * 0.13 and 0.18 <= area / (w * h) <= 0.7:
+            out.append((float(x + w / 2), float(y + h / 2), int(w), int(h)))
+    return out
+
+
+NOTE_PICTURES = ("note_single.png", "note_double.png")
+
+
+def load_note_shapes():
+    """The note pictures, if there are any, as grey shapes cropped to the note."""
+    out = []
+    for name in NOTE_PICTURES:
+        path = picture_path(name)
+        if not path:
+            continue
+        img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_UNCHANGED)
+        if img is None:
+            log(f"reel: could not read {name}")
+            continue
+        if img.ndim == 3 and img.shape[2] == 4 and img[:, :, 3].min() < 128:
+            alpha = img[:, :, 3]                        # see-through background: match the outline
+            x, y, w, h = cv2.boundingRect((alpha > 40).astype(np.uint8))
+            pad = max(2, h // 12)
+            out.append(cv2.copyMakeBorder(alpha[y:y + h, x:x + w], pad, pad, pad, pad,
+                                          cv2.BORDER_CONSTANT, value=0))
+        else:                                           # a screenshot: match it as it looks
+            out.append(img if img.ndim == 2 else img[:, :, :3].max(axis=2))
+    return out
+
+
+def _match_notes(img, shapes, threshold=0.7):
+    """_find_notes by picture. The size on screen is not known, so several are tried."""
+    bright = cv2.resize(img.max(axis=2), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    W = bright.shape[1]
+    hits = []
+    for shape in shapes:
+        for size in np.geomspace(0.05, 0.14, 9):         # picture height, as a part of the width
+            h = int(W * size)
+            w = int(h * shape.shape[1] / shape.shape[0])
+            if h < 8 or w < 5 or h >= bright.shape[0] or w >= W:
+                continue
+            res = cv2.matchTemplate(bright, cv2.resize(shape, (w, h), interpolation=cv2.INTER_AREA),
+                                    cv2.TM_CCOEFF_NORMED)
+            for _ in range(4):
+                _low, score, _at, (x, y) = cv2.minMaxLoc(res)
+                if not threshold <= score <= 1.01:
+                    break
+                hits.append((score, 2.0 * x + w, 2.0 * y + h, 2 * w, 2 * h))
+                res[max(0, y - h // 2):y + h // 2 + 1, max(0, x - w // 2):x + w // 2 + 1] = -1
+    out = []
+    for _score, x, y, w, h in sorted(hits, reverse=True):       # best first, no doubles
+        if all(abs(x - a) > (w + c) / 4 or abs(y - b) > (h + d) / 4 for a, b, c, d in out):
+            out.append((float(x), float(y), int(w), int(h)))
+    return out
+
+
+class NoteChaser:
+    """Follows the falling notes and moves the bar under them one after another."""
+
+    def __init__(self):
+        self.tracks, self.goal, self.until, self.looked_at = [], None, 0.0, 0.0
+        self.saved, self.saved_at = 0, 0.0
+        self.falling_all = []
+        self.failed = False         # one missed note: no more chasing on this reel
+
+    def judge(self, now, bar_x, bar_w, zone_h):
+        """When a note lands, was the bar under it?"""
+        for t in self.tracks:
+            if t.get("judged"):
+                continue
+            if t in self.falling_all and now - t["t"] < 0.1:
+                t["land"] = t["t"] + max(0.0, zone_h - t["y"]) / t["vy"]
+            if "land" not in t or now < t["land"] - 0.2:
+                continue
+            # the landing time is an estimate: under the bar at any moment around it counts
+            if abs(t["x"] - bar_x) <= bar_w / 2 + t["w"] * 0.5:
+                t["judged"] = True
+            elif now >= t["land"] + 0.35:
+                t["judged"] = True
+                if t["y"] >= zone_h * 0.5:      # lost sight of it high up: not enough to tell
+                    self.failed, self.goal = True, None
+                    log("reel: missed a note - staying on the fish for the rest of this reel")
+
+    def update(self, found, now, width, zone_h, fish_x):
+        old, self.tracks = self.tracks, []
+        for x, y, w, h in found:
+            # the bird that rides on the fish marker has the same colours: leave it out
+            if abs(x - fish_x) < width * 0.06 and y + h / 2 > zone_h - width * 0.11:
+                continue
+            near = [t for t in old if abs(t["x"] - x) < width * 0.04 and -3 <= y - t["y"] < width * 0.15]
+            t = min(near, key=lambda t: abs(t["y"] - y)) if near else None
+            if t:
+                old.remove(t)
+                vy = (y - t["y"]) / max(1e-3, now - t["t"])
+                t.update(vy=vy if not t["vy"] else 0.5 * (vy + t["vy"]), x=x, y=y, t=now, w=w, h=h)
+            else:
+                t = dict(x=x, y=y, y0=y, t=now, w=w, h=h, vy=0.0)
+            self.tracks.append(t)
+        # a note hidden just before landing is still judged
+        self.tracks += [t for t in old if now - t["t"] < 0.25 or
+                        ("land" in t and not t.get("judged") and t["land"] - t["t"] < 0.6)]
+        self.falling_all = self.falling(width)
+
+    def snapshot(self, pic, found, now):
+        """Keeps a few pictures of what was searched (boxes = seen as a note), to fix misses."""
+        if self.saved >= 20 or now - self.saved_at < 0.4:
+            return
+        self.saved, self.saved_at = self.saved + 1, now
+        try:
+            folder = os.path.join(data_dir(), "aria_debug")
+            os.makedirs(folder, exist_ok=True)
+            shot = pic.copy()
+            for x, y, w, h in found:
+                cv2.rectangle(shot, (int(x - w / 2), int(y - h / 2)), (int(x + w / 2), int(y + h / 2)),
+                              (0, 255, 0), 2)
+            cv2.imwrite(os.path.join(folder, f"{self.saved:02d}.png"), shot)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def falling(self, width):
+        """Only things that really move down count, so still scenery is ignored."""
+        return [t for t in self.tracks if t["y"] - t["y0"] >= width * 0.01 and t["vy"] > 0]
+
+    def aim(self, now, fish_x, bar_w, width, zone_h):
+        """Where the bar should go: under a note for a moment, otherwise on the fish."""
+        if self.failed:
+            return fish_x
+        if now >= self.until:
+            self.goal = None
+            soon = [(max(0.0, zone_h - t["y"]) / t["vy"], t["x"]) for t in self.falling(width) if not t.get("judged")]
+            soon = [s for s in soon if s[0] <= 4.0]
+            if soon:
+                eta, self.goal = min(soon)
+                self.until = now + eta + 0.1      # then straight on to the next one
+        if self.goal is None:
+            return fish_x
+        reach = bar_w * 0.15        # well under the note, so a lagging bar still catches it
+        return max(self.goal - reach, min(self.goal + reach, fish_x))
+
+
+def _reel_find_aria(img, last=None, anywhere=False):
+    """_reel_read_crystal, and if the bar dims or changes colour, keep following it by its edges."""
+    hit = _reel_read_crystal(img)
+    if last is None or (hit and hit[0] is not None and abs(hit[2] - last[1]) <= last[1] * 0.15):
+        return hit
+    pix = img.astype(np.int16)
+    shape = _bar_by_shape(pix, last, anywhere)
+    if shape is None:
+        return hit
+    h, w = img.shape[:2]
+    mid = pix[h // 4:max(h // 4 + 2, h - h // 4)]
+    return (_aria_fish(mid), shape[0], shape[1])
+
+
+_shake_seen = {"at": 0.0, "readable": False, "busy": False}
+
+
+def look_for_shake(shot):
+    """Reads a picture of the screen for the game's SHAKE button (slow, so it runs on a thread)."""
+    try:
+        if any(word[4].strip(" !.").lower() == "shake" for word in _ocr_words(shot)):
+            _shake_seen.update(at=time.time(), readable=True)
+    except Exception as e:  # noqa: BLE001
+        log(f"reel: could not look for the shake button: {e}")
+    finally:
+        _shake_seen["busy"] = False
+
+
 def _column_edges(pix):
     """(column, strength) of every upright edge that runs through most of the strip's height."""
     step = np.abs(pix[:, 2:] - pix[:, :-2]).max(axis=2)
@@ -2036,16 +2394,57 @@ def _reel_find(img, fish, bars, tol, last=None, anywhere=False):
     return (float(np.median(f)) if thin else None, shape[0], shape[1])
 
 
+def find_reel_bar(img, fish, bars, tol):
+    """Find the Fisch reel bar in a picture of the whole screen (BGR). Returns [x, y, w, h] in
+    percent, or None. It needs both the white bar and the thin fish line in the same rows, so it
+    only answers while a reel is on screen."""
+    H, W = img.shape[:2]
+    y0, x0 = int(H * 0.60), int(W * 0.15)
+    pix = img[y0:int(H * 0.96), x0:int(W * 0.85)].astype(np.int16)
+    mask = np.zeros(pix.shape[:2], bool)
+    for c in bars:
+        mask |= (np.abs(pix - np.array(c, np.int16)) <= tol).all(axis=2)
+    groups = []                 # [first row, last row, left, right] of stacked, equally long runs
+    for y in np.flatnonzero(mask.sum(axis=1) >= W * 0.03):
+        cols = np.flatnonzero(mask[y])
+        runs = np.split(cols, np.flatnonzero(np.diff(cols) > max(4, W // 60)) + 1)
+        run = max(runs, key=len)
+        a, b = int(run[0]) + x0, int(run[-1]) + x0
+        if not W * 0.035 <= b - a <= W * 0.38:
+            continue
+        g = groups[-1] if groups else None
+        if g and y + y0 - g[1] <= 2 and abs(a - g[2]) <= W * 0.01 and abs(b - g[3]) <= W * 0.01:
+            g[1] = int(y) + y0
+        else:
+            groups.append([int(y) + y0, int(y) + y0, a, b])
+    for top, bottom, a, b in sorted(groups, key=lambda g: g[0] - g[1]):     # tallest first
+        h = bottom - top + 1
+        if not H * 0.008 <= h <= H * 0.06:
+            continue
+        band = img[top:bottom + 1]
+        # the track is centred on the screen: look for a matching pair of edges round it
+        edges = _column_edges(band.astype(np.int16))
+        pairs = [(min(g1, g2), x1, x2) for x1, g1 in edges for x2, g2 in edges
+                 if W * 0.2 <= x1 <= min(a, W * 0.38) and x2 >= b and abs(x1 + x2 - W) <= W * 0.006 and min(g1, g2) >= 30]
+        left, right = max(pairs)[1:] if pairs else (int(W * 0.302), int(W * 0.699))
+        if a < left - 3 or b > right + 3:
+            continue
+        hit = _reel_read(band[:, left:right], fish, bars, tol)
+        if hit and hit[0] is not None and hit[2]:
+            return [round(100.0 * v, 2) for v in (left / W, top / H, (right - left) / W, h / H)]
+    return None
+
+
 def fisch_settings():
     """The Macro tab's Fisch options, with defaults for anything missing or broken."""
-    out = {"nav": "Navigation", "shake_ms": 35.0, "cast": 1.0, "wait": 25.0, "rod": "1", "region": None, "setup": "On", "rodtype": "Normal"}
+    out = {"nav": "Navigation", "shake_ms": 35.0, "cast": 1.0, "wait": 25.0, "rod": "1", "region": None, "setup": "On", "rodtype": "Normal", "music": "Off", "detect": "Standard"}
     saved = settings.get("fisch")
     if isinstance(saved, dict):
         for k, v in saved.items():
             if k in ("shake_ms", "cast", "wait") and isinstance(v, (int, float)):
                 out[k] = float(v)
-            elif k in ("nav", "rod", "setup", "rodtype") and isinstance(v, str):
-                out[k] = v
+            elif k in ("nav", "rod", "setup", "rodtype", "music", "detect") and isinstance(v, str):
+                out[k] = ARIA if v == "Crystal" else v
             elif k == "region" and isinstance(v, list) and len(v) == 4:
                 out[k] = v
     return out
@@ -2077,8 +2476,8 @@ def reel_result(text):
 
 # ----- reading the "You just caught a ..." message (screen only) -----
 CATCH_RE = re.compile(r"caught\s+an?\s+(.+?)\s+at\s+([\d.,]+)\s*kg", re.I)
-# Rarity is looked up by fish name (a list from the Fisch wiki). The letter colour is only the
-# backup, and only for the flat colours: animated gradients can't be told apart from one picture.
+# Rarity is looked up by fish name (a list from the Fisch wiki). The letter colours are only the
+# backup: the flat colours, plus the Exotic / Secret / Divine Secret gradients by their mix.
 FISH_WIKI_URL = "https://fischipedia.org/wiki/Fish"
 CATCH_COLOURS = {"#909090": "Trash", "#8bb7bb": "Common", "#a0fea8": "Uncommon", "#c087c6": "Unusual",
                  "#746ab1": "Rare", "#edb36b": "Legendary", "#f93c75": "Mythical", "#4963d7": "Limited",
@@ -2215,6 +2614,31 @@ def rarity_by_name(fish, table):
     return None
 
 
+def rarity_by_gradient(img):
+    """Exotic / Secret / Divine Secret from the mix of letter colours in a name, or None."""
+    dark = (img.max(axis=2) < 80).astype(np.uint8)
+    near = cv2.dilate(dark, np.ones((5, 5), np.uint8)) > 0
+    pix = img[near & (img.max(axis=2) > 140)]
+    if len(pix) < 40:
+        return None
+    hue, sat, val = cv2.cvtColor(pix.reshape(-1, 1, 3), cv2.COLOR_BGR2HSV)[:, 0].astype(int).T
+    colourful = sat >= 60
+    if colourful.mean() > 0.6:
+        h = hue[colourful]
+        warm = ((h < 25) | (h >= 170)).mean()
+        green = ((h >= 35) & (h < 80)).mean()
+        cool = ((h >= 80) & (h < 130)).mean()
+        if min(warm, green, cool) >= 0.1:                   # rainbow
+            return "Exotic"
+        if (((h >= 112) & (h < 160)).mean() > 0.85 and np.percentile(val, 75) > 225
+                and np.percentile(h, 90) - np.percentile(h, 10) >= 8):     # blue to lilac shimmer
+            return "Divine Secret"
+    elif (sat < 40).mean() > 0.9:                           # white to grey shimmer
+        if (val > 205).mean() >= 0.15 and ((val > 140) & (val < 185)).mean() >= 0.15:
+            return "Secret"
+    return None
+
+
 def rarity_by_colour(rgb):
     """Nearest flat rarity colour, or None if none is close."""
     def lab(c):
@@ -2273,7 +2697,11 @@ def parse_catch(img, words, table=None):
     sizes = [w for w in before if w.lower() in CATCH_SIZES]
     mutation = [w for w in before if w.lower() not in CATCH_TRAITS + CATCH_SIZES]
     colour, rgb = _word_colour(img, boxes[-1])
-    return {"fish": fish, "kg": found.group(2), "colour": colour, "rgb": rgb,
+    name = boxes[start:]                    # a gradient runs across the whole name
+    x1, y1 = min(b[0] for b in name), min(b[1] for b in name)
+    x2, y2 = max(b[0] + b[2] for b in name), max(b[1] + b[3] for b in name)
+    gradient = rarity_by_gradient(img[max(0, y1 - 2):y2 + 2, max(0, x1 - 2):x2 + 2])
+    return {"fish": fish, "kg": found.group(2), "colour": colour, "rgb": rgb, "gradient": gradient,
             "traits": ", ".join(traits), "size": " ".join(sizes), "mutation": " ".join(mutation)}
 
 
@@ -2308,6 +2736,94 @@ def check_level():
         threading.Thread(target=read_level, args=(screen_box(80, 75, 20, 25),), daemon=True).start()
 
 
+# ----- relics: counted from the saved catches, so Reset stats clears them too -----
+RELIC_KINDS = ("Enchanted", "Sovereign", "Exalted", "Cosmic", "Empyrean", "Crusted")
+def relic_icon(name, size):
+    """The relic's logo (images\\fisch\\<kind>_relic.png) as BGRA within size x size, or None."""
+    kind = name.split()[0].lower()
+    file = f"{'enchanted' if kind == 'enchant' else kind}_relic.png"
+    places = [asset_path(os.path.join("fisch", file))]
+    places += [os.path.join(base, "images", "fisch", file)
+               for base in (app_dir(), getattr(sys, "_MEIPASS", app_dir()))]
+    for path in places:
+        if os.path.isfile(path):
+            img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_UNCHANGED)
+            if img is not None and img.ndim == 3 and img.shape[2] == 4:
+                g = size / max(img.shape[:2])
+                return cv2.resize(img, None, fx=g, fy=g, interpolation=cv2.INTER_AREA)
+    return None
+
+
+def load_relics():
+    """{relic name: how many are in the saved catches}."""
+    with _catches_lock:
+        try:
+            with open(catches_path(), "r", encoding="utf-8-sig") as fh:
+                catches = json.load(fh)
+        except (OSError, ValueError):       # none yet, or damaged (save_catch keeps a copy)
+            return {}
+    counts = {}
+    for e in catches if isinstance(catches, list) else []:
+        if isinstance(e, dict) and e.get("rarity") == "Relic" and str(e.get("fish", "")).endswith("Relic"):
+            counts[e["fish"]] = counts.get(e["fish"], 0) + 1
+    return counts
+
+
+def relic_name(fish):
+    """'shiny exaited Relic' -> 'Exalted Relic'; None when it isn't a relic."""
+    words = fish.strip(" .!").split()
+    if not words or not difflib.get_close_matches(words[-1].lower(), ["relic"], 1, 0.8):
+        return None
+    words = [w for w in words[:-1] if w.lower() not in CATCH_TRAITS + CATCH_SIZES]
+    if not words:
+        return "Relic"
+    kind = words[-1].capitalize()           # anything before the kind is a mutation
+    known = set(RELIC_KINDS) | {n.split()[0] for n in load_relics() if " " in n}
+    if kind not in known:
+        kind = (difflib.get_close_matches(kind, list(known), 1, 0.85) or [kind])[0]
+    return f"{kind} Relic"
+
+
+# ----- every catch with its details, in a file of its own (Reset stats clears it) -----
+_catches_lock = threading.Lock()
+
+
+def catches_path():
+    return os.path.join(data_dir(), "fisch_catches.json")
+
+
+def save_catch(entry):
+    with _catches_lock:
+        try:
+            try:
+                with open(catches_path(), "r", encoding="utf-8-sig") as fh:
+                    catches = json.load(fh)
+                if not isinstance(catches, list):
+                    raise ValueError("not a list")
+            except FileNotFoundError:
+                catches = []
+            except ValueError:          # damaged: keep a copy instead of writing over it
+                os.replace(catches_path(), catches_path() + ".bad")
+                log("catch: fisch_catches.json was damaged, kept as fisch_catches.json.bad")
+                catches = []
+            catches.append(entry)
+            with open(catches_path() + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(catches, fh, indent=1, ensure_ascii=False)
+            os.replace(catches_path() + ".tmp", catches_path())
+        except OSError as e:
+            log(f"catch: could not save it: {e}")
+
+
+def clear_catches():
+    with _catches_lock:
+        try:
+            os.remove(catches_path())
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log(f"catch: could not clear the saved catches: {e}")
+
+
 def read_catch(box):
     """Background thread: wait for the message, then log it and send it to Discord."""
     try:
@@ -2324,9 +2840,22 @@ def read_catch(box):
             if key == _catch["seen"][0] and time.time() - _catch["seen"][1] < 12:
                 return                      # the message from the previous catch is still up
             _catch["seen"] = (key, time.time())
-            rarity = (rarity_by_name(fish, table)
+            rarity = (rarity_by_name(fish, table) or got["gradient"]
                       or (colour != "gradient" and rarity_by_colour(rgb)) or "Unknown")
+            if rarity == "Mythic":
+                rarity = "Mythical"
+            if rarity == "Divine":
+                rarity = "Divine Secret"
+            relic = relic_name(f"{got['mutation']} {fish}")
+            if relic:
+                fish, rarity = relic, "Relic"
+                got["mutation"] = " ".join(w for w in got["mutation"].split()
+                                           if w.lower() not in relic.lower().split())
             fisch_event("catch", fish=fish, kg=kg, rarity=rarity, mutation=got["mutation"])
+            save_catch({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "fish": fish,
+                        "kg": _kg({"kg": kg}), "rarity": rarity, "mutation": got["mutation"],
+                        "size": got["size"], "traits": got["traits"],
+                        "colour": "#%02x%02x%02x" % tuple(rgb), "level": _catch.get("level", "")})
             _reel_state.update(result=f"Caught {fish} ({rarity})", result_until=time.time() + 2.0)
             extra = [(label, got[key]) for label, key in
                      (("Mutation", "mutation"), ("Size", "size"), ("Special", "traits")) if got[key]]
@@ -2381,6 +2910,15 @@ def _macro_reel(area, start_wait, fish, bars, tol, shake=0.0, cast=0.0):
     rodtype = cfg["rodtype"] if cfg else "Normal"
     first_x = moved_at = dark_at = None
     changed_at = 0.0
+    auto = bool(cfg) and not cfg["region"] and rodtype != ARIA      # no region picked: look for the bar ourselves
+    looked_at, candidate = 0.0, None
+    lost_saved, lost_saved_at = 0, 0.0
+    bar_saved, bar_saved_at = 0, 0.0
+    steer_logged = 0.0
+    music = NoteChaser() if rodtype == ARIA and cfg["music"] == "On" else None
+    zone = screen_box(*note_zone(area)) if music else None
+    shapes = load_note_shapes() if music and cfg["detect"] == "Pictures" else []
+    _reel_state["notes"] = []
 
     def hold(want):
         nonlocal held, pressed_at
@@ -2402,6 +2940,7 @@ def _macro_reel(area, start_wait, fish, bars, tol, shake=0.0, cast=0.0):
                 changed_at = time.time()
         hold(want)
 
+    frame_at = 0.0
     try:
         if cast:
             _reel_state.update(text="Casting")
@@ -2411,23 +2950,76 @@ def _macro_reel(area, start_wait, fish, bars, tol, shake=0.0, cast=0.0):
             hold(False)
             wait(1.0, scan=False)
             start = time.time()
-        _reel_state.update(text="Shake minigame" if shake else "Waiting for a bite")
+        _reel_state.update(text="Waiting for a bite")
         detail("Waiting for the reel bar")
+        waiting_since, shake_looked = time.time(), 0.0
         while True:
             tick()
+            fps = settings.get("capture_fps", 0)
+            if fps:                     # the chosen limit on screenshots per second
+                wait(max(0.0, frame_at + 1.0 / fps - time.time()), scan=False)
+                frame_at = time.time()
             now = time.time()
+            by_picture = (seen is None and cfg and cfg["detect"] == "Pictures"
+                          and image_exists("shake.png"))
+            if by_picture and now - shake_looked >= 0.8:      # the person's own picture of the button
+                shake_looked = now
+                tpl = _macro_image("shake.png")      # several sizes, so its scale need not be exact
+                sizes = tuple(n / 20 for n in range(10, 33))        # 0.5x to 1.6x
+                match = tpl is not None and best_match_any_size(grab_screen(), tpl, sizes)[0]
+                if match and match[2] >= relax(image_conf("shake.png", CUSTOM_IMG_THRESHOLD)):
+                    _shake_seen.update(at=time.time(), readable=True)
+            elif seen is None and cfg and IS_WIN and not _shake_seen["busy"] and now - shake_looked >= 0.8:
+                shake_looked, _shake_seen["busy"] = now, True
+                # stops above the reel region, so our own status label is not read
+                pic = np.array(_thread_sct().grab(screen_box(10, 8, 80, max(10.0, area[1] - 16))))[:, :, :3]
+                threading.Thread(target=look_for_shake, args=(pic,), daemon=True).start()
             last, lost = None, False
             if seen is not None and bar_at:
                 lost = now - seen > 0.3                 # out of sight for a while: search everywhere
                 drift = bar_v * min(0.08, now - seen)
                 last = (bar_x + drift, last_w)
-            hit = _reel_find(np.array(_thread_sct().grab(box))[:, :, :3], fish, bars, tol, last, lost)
+            if auto and seen is None and now - looked_at >= 0.25:
+                looked_at = now
+                region = find_reel_bar(np.array(_thread_sct().grab(_monitor))[:, :, :3], fish, bars, tol)
+                if region and candidate and abs(region[1] - candidate[1]) <= 1.0:   # seen twice
+                    box = screen_box(*region)
+                    width, last_w, auto = box["width"], box["width"] * 0.25, False
+                    cbox = screen_box(20, max(0.0, region[1] - 18), 60, max(1.0, min(18.0, region[1])))
+                    log("reel: found the reel bar automatically")
+                candidate = region
+            shot = np.array(_thread_sct().grab(box))[:, :, :3]
+            if rodtype == ARIA:
+                hit = _reel_find_aria(shot, last, lost)
+                if seen is not None and (hit is None or hit[0] is None) and lost_saved < 20 \
+                        and now - lost_saved_at >= 0.5:     # keep a few pictures of misses
+                    lost_saved, lost_saved_at = lost_saved + 1, now
+                    try:
+                        folder = os.path.join(data_dir(), "aria_debug")
+                        os.makedirs(folder, exist_ok=True)
+                        cv2.imwrite(os.path.join(folder, f"fish_lost_{lost_saved:02d}.png"), shot)
+                    except Exception:  # noqa: BLE001
+                        pass
+            else:
+                hit = _reel_find(shot, fish, bars, tol, last, lost)
             if seen is None:        # not biting yet: two good frames in a row start the reel
+                if _shake_seen["at"] >= waiting_since:
+                    _reel_state.update(text="Shaking" if now - _shake_seen["at"] < 3 else "Waiting for a bite")
                 found = found + 1 if hit and hit[0] is not None and hit[2] else 0
                 if found >= 2:
                     _reel_state.update(text="Minigame: reeling", result_until=0.0, bite_until=now + 1.0)
                     detail("Reeling")
                     seen = start = now
+                # only trusted once the button has been read at least once since the program started
+                elif (_shake_seen["readable"] and not found
+                      and now - max(_shake_seen["at"], waiting_since) > 7.0):
+                    reel_result("Cast failed")
+                    log("reel: no shake button and no reel bar - casting again")
+                    if cfg["rod"].strip():
+                        for _ in range(2):
+                            pydirectinput.press(cfg["rod"].strip().lower())
+                            wait(0.4, scan=False)
+                    return
                 elif now - start > start_wait:
                     reel_result("No bite")
                     fisch_event("nobite")
@@ -2468,6 +3060,22 @@ def _macro_reel(area, start_wait, fish, bars, tol, shake=0.0, cast=0.0):
                     moved_at = now
                 _reel_state["hud"] = (centre / width, bar_w / width,
                                       None if raw is None else raw / width, held)
+                if rodtype == ARIA and bar_saved < 40 and now - bar_saved_at >= 0.5:
+                    bar_saved, bar_saved_at = bar_saved + 1, now   # debug: what is seen as the bar
+                    try:
+                        folder = os.path.join(data_dir(), "aria_debug")
+                        os.makedirs(folder, exist_ok=True)
+                        marked = np.ascontiguousarray(shot).copy()
+                        for x, colour in ((centre - bar_w / 2, (0, 255, 0)), (centre + bar_w / 2, (0, 255, 0)),
+                                          (raw, (0, 0, 255))):
+                            if x is not None:
+                                x = max(0, min(marked.shape[1] - 1, int(x)))
+                                cv2.line(marked, (x, 0), (x, marked.shape[0] - 1), colour, 2)
+                        cv2.imwrite(os.path.join(folder, f"bar_{bar_saved:02d}.png"), np.vstack((shot, marked)))
+                        log(f"reel debug {bar_saved:02d}: bar {centre / width:.2f} size {bar_w / width:.2f} "
+                            f"fish {'-' if raw is None else round(raw / width, 2)} held {held}")
+                    except Exception as e:  # noqa: BLE001
+                        log(f"reel debug: {e}")
                 if raw is not None:
                     # ignore a one or two frame jump of the fish line (flashes, particles)
                     if target is not None and abs(raw - target) > width * 0.25 and jumps < 2:
@@ -2477,23 +3085,49 @@ def _macro_reel(area, start_wait, fish, bars, tol, shake=0.0, cast=0.0):
                             prev, fish_v = (prev[0], prev[1], raw), 0.0
                         target, target_at, jumps = raw, now, 0
                 if target is not None and now - target_at < 0.45:     # remember a hidden fish briefly
+                    aim = target
+                    if music and not music.failed:
+                        music.judge(now, centre, bar_w, zone["height"])
+                        if music.failed:
+                            _reel_state["notes"] = []
+                    if music and not music.failed:
+                        if now - music.looked_at >= 0.04:
+                            music.looked_at = now
+                            pic = np.array(_thread_sct().grab(zone))[:, :, :3]
+                            # Pictures mode (with note pictures there), else by colour
+                            found_notes = _match_notes(pic, shapes) if shapes else _find_notes(pic)
+                            music.update(found_notes, now, width, zone["height"], target)
+                            music.snapshot(pic, found_notes, now)
+                            _reel_state["notes"] = [
+                                (t["x"] / width, t["y"] / zone["height"], t["w"] / width,
+                                 t["h"] / zone["height"], t["vy"] / zone["height"], t["t"])
+                                for t in music.falling(width)]
+                        aim = music.aim(now, target, bar_w, width, zone["height"])
                     if prev and now > prev[0]:
                         dt, limit = now - prev[0], width * 2.5
                         bar_v += 0.6 * (max(-limit, min(limit, (centre - prev[1]) / dt)) - bar_v)
                         fish_v += 0.6 * (max(-limit, min(limit, (target - prev[2]) / dt)) - fish_v)
                     prev = (now, centre, target)
-                    if target < bar_w / 2:                  # fish at an end: just pin the bar there
+                    if aim < bar_w / 2:                  # fish at an end: just pin the bar there
                         steer(False)
-                    elif target > width - bar_w / 2:
+                    elif aim > width - bar_w / 2:
                         steer(True)
                     else:
-                        control = 0.5 * (target - centre) - 0.28 * (bar_v - fish_v)
+                        control = 0.5 * (aim - centre) - 0.28 * (bar_v - (fish_v if aim == target else 0.0))
                         dead = max(2.0, width * 0.005)
                         # on target: tap quickly so the bar hovers instead of drifting
                         steer(control > 0 if abs(control) > dead else now % 0.06 < 0.03)
+                    if rodtype == ARIA and now - steer_logged >= 0.2:     # debug: what it decided
+                        steer_logged = now
+                        side = ("left end" if aim < bar_w / 2 else
+                                "right end" if aim > width - bar_w / 2 else "follow")
+                        log(f"reel steer: aim {aim / width:.2f} fish {target / width:.2f} "
+                            f"bar {centre / width:.2f} size {bar_w / width:.2f} "
+                            f"speed {bar_v / width:.2f} {side} held {held}")
                 else:
                     hold(False)
                     prev = None
+                    _reel_state["notes"] = []
             if seen is not None and now - start > 120:
                 reel_result("Gave up (too long)")
                 log("reel: gave up after too long")
@@ -2609,6 +3243,21 @@ def parse_macro(text):
                 node = ("together", mode, [lane], no)
                 stack[-1][0].append(node)
                 stack.append((lane[1], no, "together", node))
+            elif cmd == "schedule":
+                _macro_args(cmd, args, 1, 2, "schedule interval|clock [HOURS]  ...  end")
+                mode, hours, err = args[0].lower(), 1.0, None
+                try:
+                    if mode not in ("interval", "clock"):
+                        raise MacroSyntaxError("'schedule' takes interval or clock")
+                    if len(args) == 2:
+                        hours = _macro_num(args[1], "hours", 0.01, 24)
+                except MacroSyntaxError as e:
+                    err = e
+                node = ("schedule", mode, [], hours, no)
+                stack[-1][0].append(node)
+                stack.append((node[2], no, "schedule", node))
+                if err is not None:
+                    raise err
             elif cmd == "also":
                 _macro_args(cmd, args, 0, 1, "also [SECONDS]   (seconds after the 'together' started)")
                 if stack[-1][2] != "together":
@@ -2646,7 +3295,7 @@ def count_macro_nodes(nodes):
     total = 0
     for n in nodes:
         total += 1
-        if n[0] in ("repeat", "listen", "step", "initial"):
+        if n[0] in ("repeat", "listen", "step", "initial", "schedule"):
             total += count_macro_nodes(n[2])
         elif n[0] == "if":
             total += count_macro_nodes(n[2]) + count_macro_nodes(n[3])
@@ -2696,7 +3345,7 @@ def estimate_nodes(nodes):
             info = together_timeline(n)
             total += info["total"]
             exact = exact and info["exact"]
-        elif op in ("stop", "listen"):
+        elif op in ("stop", "listen", "schedule", "waitgone"):
             exact = False
     return total, exact
 
@@ -2972,7 +3621,7 @@ _discord_warned = [False]
 
 def discord_fill(text):
     """{runs} {time} in a Discord block's text."""
-    values = {"{time}": time.strftime("%H:%M"), "{runs}": stats["runs"]}
+    values = {"{time}": time.strftime("%H:%M"), "{runs}": stats["runs"], "{errors}": stats["errors"]}
     for k, v in values.items():
         text = text.replace(k, str(v))
     return text
@@ -3134,6 +3783,50 @@ def progress_rec(fraction):
 _initial_ran = set()        # line numbers of "initial" blocks already played since Start
 
 
+_schedules = {}             # line of a "schedule" block -> (Start time, when it is next due)
+
+
+def schedule_due(mode, hours, line):
+    """interval: on the hours of the wall clock.  clock: every N hours of run time."""
+    now, step = time.time(), hours * 3600.0
+    born = report["t0"]
+    seen = _schedules.get(line)
+    local = now + time.localtime(now).tm_gmtoff
+    if seen is None or seen[0] != born:
+        due = (local // step + 1) * step - (local - now) if mode == "interval" else (born or now) + step
+        _schedules[line] = (born, due)
+        return False
+    due = seen[1]
+    if now < due:
+        return False
+    while due <= now:
+        due += step
+    _schedules[line] = (born, due)
+    return True
+
+
+def macro_wait_gone(name):
+    """Wait until the picture has been off the screen for three looks in a row."""
+    misses = 0
+    while misses < 3:
+        wait(0.5)
+        misses = 0 if _macro_find(name, grab_screen()) else misses + 1
+
+
+def macro_graph(title):
+    if not webhook_url():
+        log("Discord graph skipped: no webhook (or bot) is set up in Settings > Discord")
+        return
+
+    def work():
+        try:
+            ok, msg = send_stats_graph(title, partial=True)
+            log("Discord: stats graph sent" if ok else f"Discord: {msg}")
+        except Exception as e:  # noqa: BLE001
+            log(f"Discord: could not build the graph: {type(e).__name__}: {e}")
+    threading.Thread(target=work, daemon=True).start()
+
+
 def run_macro_nodes(nodes):
     tracked = nodes is _progress["nodes"]
     index = 0
@@ -3189,6 +3882,22 @@ def run_macro_nodes(nodes):
             log("Macro: stop() - stopping")
             request_stop()
             raise SystemExit
+        elif op in ("addrun", "adderror"):
+            stats["runs" if op == "addrun" else "errors"] += 1
+            push_stats()
+        elif op == "resettime":
+            ev.put(("run_started",))           # "Last run" counts from 0 again
+        elif op in ("runsname", "errorsname"):
+            key = "runs" if op == "runsname" else "errors"
+            stat_names[key] = node[1].strip()[:12] or STAT_NAMES[key]
+            ev.put(("stat_names",))
+        elif op == "schedule":
+            if schedule_due(node[1], node[3], node[4]):
+                run_macro_nodes(node[2])
+        elif op == "waitgone":
+            macro_wait_gone(node[1])
+        elif op == "discordgraph":
+            macro_graph(node[1])
         elif op == "move":
             pydirectinput.moveTo(node[1], node[2])
         elif op == "moverel":
@@ -3885,10 +4594,19 @@ def webhook_url():
     """Where messages are sent: the bot's channel (bot mode) or the webhook URL. '' = Discord is off.
     (The name is kept: every "is Discord on?" check in the macro uses it.)"""
     wh = settings["webhook"]
+    if not wh["enabled"]:
+        return ""
     if wh["use_bot"]:
         return f"{DISCORD_API}/channels/{wh['channel_id'].strip()}/messages" if bot_ready() else ""
     url = wh["url"].strip()
     return url if url.startswith("https://") and "/api/webhooks/" in url else ""
+
+
+def graph_channel_id():
+    """The bot's separate channel for stats graphs. '' = none (webhook mode, empty or not a number)."""
+    wh = settings["webhook"]
+    cid = wh["graph_channel_id"].strip()
+    return cid if wh["use_bot"] and cid.isdigit() else ""
 
 
 def mention_id():
@@ -3897,10 +4615,15 @@ def mention_id():
     return uid if wh["mention"] and uid.isdigit() else ""
 
 
-def post_webhook(text, png=None, ping=True, title="ymir", embed=None):
-    """Send one message (optionally with a PNG picture). Blocks; returns (ok, message)."""
+def post_webhook(text, png=None, ping=True, title="ymir", embed=None, channel=""):
+    """Send one message (optionally with a PNG picture). Blocks; returns (ok, message).
+    channel = bot mode only: post in this channel ID instead of the main one."""
     url = webhook_url()
+    if url and channel and settings["webhook"]["use_bot"]:
+        url = f"{DISCORD_API}/channels/{channel}/messages"
     if not url:
+        if not settings["webhook"]["enabled"]:
+            return False, "Discord is turned off"
         if settings["webhook"]["use_bot"]:
             return False, "The bot token or the channel ID is missing / not valid"
         return False, "No valid webhook URL (it starts with https://discord.com/api/webhooks/)"
@@ -3937,10 +4660,11 @@ def post_webhook(text, png=None, ping=True, title="ymir", embed=None):
             return True, "Sent"
     except urllib.error.HTTPError as e:
         if settings["webhook"]["use_bot"] and e.code in (401, 403, 404):
+            where = "graph channel" if channel else "channel"
             return False, {401: "Discord rejected the bot token (401)",
-                           403: "The bot can't write in that channel (403): give it View Channel, "
+                           403: f"The bot can't write in that {where} (403): give it View Channel, "
                                 "Send Messages and Attach Files",
-                           404: "Channel not found (404): check the channel ID"}[e.code]
+                           404: f"The {where} was not found (404): check its ID"}[e.code]
         return False, f"Discord answered {e.code} {e.reason}"
     except (urllib.error.URLError, OSError, ValueError) as e:
         return False, f"Could not reach Discord: {e}"
@@ -4032,8 +4756,11 @@ def _bot_run(cmd):
             _bot_say("", png=png, title="Screenshot")
         elif cmd in ("stats", "graph"):
             ok, msg = send_stats_graph("Stats", partial=True)
+            other = graph_channel_id()
             if not ok:
                 _bot_say(f"Could not send the stats: {msg}")
+            elif other and other != settings["webhook"]["channel_id"].strip():
+                _bot_say(f"Stats posted in <#{other}>")
         elif cmd == "status":
             _bot_say(_bot_status_text())
         elif cmd in ("help", "commands"):
@@ -4108,14 +4835,14 @@ def _bot_loop(stop, token, channel):
 def bot_restart():
     """Start / stop / restart the command listener so it matches the Discord settings."""
     wh = settings["webhook"]
-    sig = (bool(wh["use_bot"]), wh["bot_token"].strip(), wh["channel_id"].strip())
+    sig = (bool(wh["use_bot"]), wh["bot_token"].strip(), wh["channel_id"].strip(), wh["enabled"])
     if sig == _bot["sig"]:
         return
     _bot["sig"] = sig
     if _bot["stop"] is not None:
         _bot["stop"].set()
         _bot["stop"] = None
-    if bot_ready():
+    if wh["enabled"] and bot_ready():
         stop = threading.Event()
         _bot["stop"] = stop
         threading.Thread(target=_bot_loop, args=(stop, sig[1], sig[2]), daemon=True).start()
@@ -4207,12 +4934,12 @@ def render_graph(hourly, totals, run_seconds, hours=1):
             text(time.strftime("%H:%M", time.localtime(h["t"])), cx, bottom_y + 24, 0.45, SUB, 1, "c")
 
     per = "per hour" if hours == 1 else f"per {hours} hours"
-    bar_chart(70, 540, f"Runs {per}",
-              [("Runs", "runs", GREEN), ("Errors", "errors", RED)],
+    bar_chart(70, 540, f"{stat_names['runs']} {per}",
+              [(stat_names["runs"], "runs", GREEN), (stat_names["errors"], "errors", RED)],
               "No full hour recorded yet")
 
     text("Totals (since reset)", 680, 102, 0.6, SUB)
-    rows = (("Runs", totals["runs"], GREEN), ("Errors", totals["errors"], RED),
+    rows = ((stat_names["runs"], totals["runs"], GREEN), (stat_names["errors"], totals["errors"], RED),
             ("Run time", fmt_time(run_seconds), TEXT))
     y = 144
     for label, value, color in rows:
@@ -4225,10 +4952,11 @@ def render_graph(hourly, totals, run_seconds, hours=1):
 
 # ----- Fisch report: what was caught, not just how many runs -----
 fisch_events = []     # {"t", "kind": "catch" / "miss" / "nobite", fish, kg, rarity, mutation}
-RARITY_ORDER = ("Trash", "Common", "Uncommon", "Unusual", "Rare", "Legendary", "Mythical",
-                "Exotic", "Secret", "Unknown")
+RARITY_ORDER = ("Trash", "Common", "Uncommon", "Unusual", "Rare", "Legendary", "Relic",
+                "Limited", "Mythical", "Exotic", "Secret", "Divine Secret", "Unknown")
 RARITY_BGR = ((110, 110, 110), (190, 190, 190), (120, 200, 110), (200, 190, 70), (235, 140, 70),
-              (50, 180, 250), (200, 90, 220), (90, 90, 245), (170, 240, 90), (140, 120, 110))
+              (50, 180, 250), (178, 249, 117), (215, 99, 73), (200, 90, 220), (90, 90, 245), (245, 245, 245),
+              (252, 160, 185), (140, 120, 110))
 
 
 def fisch_event(kind, **info):
@@ -4246,12 +4974,19 @@ def _rarity_index(name):
     return RARITY_ORDER.index(name) if name in RARITY_ORDER else len(RARITY_ORDER) - 1
 
 
+def _top_tier(e):
+    return e["rarity"] in ("Mythical", "Exotic", "Secret", "Divine Secret")
+
+
 def render_fisch_graph(events, start, end, totals, run_seconds):
     """Fisch report for the time start..end, as PNG bytes. events = the whole session."""
     BG, CARD, GRID = (23, 16, 13), (34, 23, 19), (56, 40, 34)       # BGR colours
     TEXT, SUB, BLUE = (242, 233, 230), (152, 131, 122), (255, 161, 78)
     font = cv2.FONT_HERSHEY_SIMPLEX
-    img = np.full((720, 960, 3), BG, np.uint8)
+    relics = sorted(load_relics().items(), key=lambda kv: (-kv[1], kv[0]))
+    relic_rows = (min(len(relics), 16) + 1) // 2
+    height = 720 + (68 + relic_rows * 52 if relics else 0)
+    img = np.full((height, 960, 3), BG, np.uint8)
 
     def text(s, x, y, scale=0.5, color=TEXT, thick=1, anchor="l"):
         s = str(s).replace("\u2019", "'").encode("ascii", "replace").decode()
@@ -4280,8 +5015,8 @@ def render_fisch_graph(events, start, end, totals, run_seconds):
              ("Fish per hour", f"{len(got) * 3600 / span:.0f}", "at this pace"),
              ("Catch rate", f"{100 * len(got) / tries:.0f}%" if tries else "-",
               f"{len(got)} of {tries} casts"),
-             ("Total weight", f"{sum(map(_kg, got)):,.1f} kg",
-              f"avg {sum(map(_kg, got)) / len(got):,.1f} kg" if got else ""))
+             ("Mythical or better", sum(map(_top_tier, got)),
+              f"{sum(map(_top_tier, every))} this session"))
     for i, (label, value, note) in enumerate(tiles):
         x = 20 + i * 232
         card(x, 58, x + 224, 158, label)
@@ -4322,15 +5057,16 @@ def render_fisch_graph(events, start, end, totals, run_seconds):
     cv2.circle(img, (710, 305), 70 if not got else 44, GRID if not got else CARD, -1, cv2.LINE_AA)
     text(len(got), 710, 313, 0.75, TEXT, 2, "c")
     y = 220
+    row_h = min(22, 210 // max(1, sum(map(bool, counts))))     # keep a long legend inside the card
     for r, n in reversed(list(enumerate(counts))):
         if n:
             cv2.rectangle(img, (800, y - 10), (810, y), RARITY_BGR[r], -1)
             text(RARITY_ORDER[r], 818, y, 0.4)
             text(n, 928, y, 0.4, SUB, 1, "r")
-            y += 22
+            y += row_h
 
     card(20, 452, 610, 700, "Best catches this period")
-    best = sorted(got, key=lambda e: (_rarity_index(e["rarity"]) % 9, _kg(e)), reverse=True)[:5]
+    best = sorted(got, key=lambda e: (-1 if e["rarity"] not in RARITY_ORDER[:-1] else _rarity_index(e["rarity"]), _kg(e)), reverse=True)[:5]
     for i, e in enumerate(best):
         y = 516 + i * 40
         r = _rarity_index(e["rarity"])
@@ -4342,8 +5078,7 @@ def render_fisch_graph(events, start, end, totals, run_seconds):
         text("No catches read in this period", 315, 580, 0.55, SUB, 1, "c")
 
     card(620, 452, 940, 700, "This session")
-    rows = (("Fish caught", len(every)), ("Total weight", f"{sum(map(_kg, every)):,.1f} kg"),
-            ("Mutated fish", sum(1 for e in every if e.get("mutation"))),
+    rows = (("Fish caught", len(every)), ("Mutated fish", sum(1 for e in every if e.get("mutation"))),
             ("No bite (period)", sum(e["kind"] == "nobite" for e in now)),
             ("Not caught / unread", sum(e["kind"] == "miss" for e in now)),
             ("Errors", totals["errors"]), ("Run time", fmt_time(run_seconds)))
@@ -4351,6 +5086,26 @@ def render_fisch_graph(events, start, end, totals, run_seconds):
         y = 510 + i * 29
         text(label, 638, y, 0.48, SUB)
         text(value, 922, y, 0.55, BLUE, 1, "r")
+
+    if relics:
+        card(20, 712, 940, height - 20, f"Relics: {sum(n for _k, n in relics)} caught since reset")
+        if len(relics) > 16:
+            text(f"+{len(relics) - 16} more kinds", 922, 740, 0.45, SUB, 1, "r")
+        recent = [e["fish"] for e in now if e["kind"] == "catch" and e["rarity"] == "Relic"]
+        for i, (name, count) in enumerate(relics[:16]):
+            x, y = 38 + (i % 2) * 460, 782 + (i // 2) * 52
+            cv2.circle(img, (x + 23, y - 6), 25, (96, 84, 76), -1, cv2.LINE_AA)    # lifts dark logos
+            icon = relic_icon(name, 46)
+            if icon is not None:            # blended onto the card by its transparency
+                h, w = icon.shape[:2]
+                top, left = y - 6 - h // 2, x + (46 - w) // 2
+                alpha = icon[:, :, 3:] / 255.0
+                under = img[top:top + h, left:left + w]
+                under[:] = (icon[:, :, :3] * alpha + under * (1 - alpha)).astype(np.uint8)
+            text(name[:28], x + 58, y, 0.5)
+            if name in recent:
+                text(f"+{recent.count(name)} this period", x + 360, y, 0.4, SUB, 1, "r")
+            text(count, x + 420, y, 0.55, BLUE, 1, "r")
     return cv2.imencode(".png", img)[1].tobytes()
 
 
@@ -4377,17 +5132,36 @@ def send_stats_graph(label, partial=False):
         png = render_fisch_graph(list(fisch_events), start, end, snapshot(), run)
     else:
         png = render_graph(entries, snapshot(), run, hours)
-    return post_webhook(label, png=png, ping=False, title="Stats report")
+    return post_webhook(label, png=png, ping=False, title="Stats report",
+                        channel=graph_channel_id())
+
+
+def next_clock_mark(after, hours):
+    """The next full hour after `after` that is a multiple of `hours` (local time, restarts at midnight)."""
+    t = time.localtime(after)
+    hour = min(24, (t.tm_hour // hours + 1) * hours)
+    mark = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, 0, 0, 0, 0, -1))
+    while mark <= after:        # the repeated hour when the clocks go back
+        mark += 3600
+    return mark
 
 
 def reporter_main(run_id):
     """Background timer: every N hours (Settings) while the macro runs, record that interval
     and (if turned on) send the graph to Discord."""
     last = time.time()
+    plan, due = None, 0.0
     while report["run"] == run_id and running():
         time.sleep(1)
-        if time.time() - last < 3600 * settings["webhook"]["graph_hours"]:
+        wh = settings["webhook"]
+        wanted = (wh["graph_on_clock"], wh["graph_hours"])
+        if wanted != plan:          # first pass, after a report, or the setting was changed
+            plan = wanted
+            on_clock, hours = plan
+            due = next_clock_mark(time.time(), hours) if on_clock else last + 3600 * hours
+        if time.time() < due:
             continue
+        plan = None
         last = time.time()
         report["window"] = (report["since"], last)
         report["since"] = last
@@ -4459,13 +5233,33 @@ _save_lock = threading.Lock()
 
 
 def stats_file_settings():
-    """The settings part of the stats json."""
-    return dict(settings)
+    """The settings part of the stats json (window places have their own file)."""
+    return {k: v for k, v in settings.items() if k not in ("window", "windows")}
+
+
+WINDOWS_FILE = "ymir_windows.json"     # Documents\\ymir: where every window was left
+
+
+def windows_path():
+    return os.path.join(data_dir(), WINDOWS_FILE)
+
+
+def save_windows():
+    try:
+        with _save_lock:
+            tmp = windows_path() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"window": settings.get("window"), "windows": settings.get("windows", {})},
+                          f, indent=2)
+            os.replace(tmp, windows_path())
+    except OSError as e:
+        log(f"Could not save the window positions: {e}")
 
 
 def save_stats():
     """Writes stats AND settings (same json). Resetting stats never touches settings."""
-    data = {"runs": stats["runs"], "errors": stats["errors"], "settings": stats_file_settings()}
+    data = {"runs": stats["runs"], "errors": stats["errors"], "settings": stats_file_settings(),
+            "loot": {k: v for k, v in loot_store.items() if v}, "counter_names": config_names}
     try:
         with _save_lock:   # the macro thread and the Settings window both save
             tmp = stats_path() + ".tmp"
@@ -4570,17 +5364,33 @@ def offer_backup_restore():
 
 def load_stats():
     migrate_old_stats()
+    places = _read_json(windows_path())
+    places = places if isinstance(places, dict) else None
     try:
         with open(stats_path(), encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
+        load_settings(places)
         return  # no file yet (or unreadable): start from zero
-    load_settings(data.get("settings"))
+    saved = data.get("settings")
+    saved = dict(saved) if isinstance(saved, dict) else {}
+    saved.update(places or {})
+    load_settings(saved)
+    if places is None:              # first time: move the old positions into their own file
+        save_windows()
     try:
         stats["runs"] = int(data.get("runs", 0))
         stats["errors"] = int(data.get("errors", 0))
     except (TypeError, ValueError):
         pass
+    try:
+        for config, items in data.get("loot", {}).items():
+            loot_store[config] = {name: [int(v[0]), str(v[1]), str(v[2])] for name, v in items.items()}
+        for config, names in data.get("counter_names", {}).items():
+            config_names[config] = {k: str(names[k]) for k in STAT_NAMES if k in names}
+    except (AttributeError, TypeError, ValueError, IndexError):
+        pass
+    use_config_names(settings["family"])
 
 
 def push_stats(save=True):
@@ -4593,8 +5403,9 @@ def reset_stats():
     """Erase the counters back to 0 (every setting stays)."""
     stats.update(runs=0, errors=0)
     fisch_events.clear()
+    clear_catches()
     report["since"] = time.time()
-    ev.put(("loot_clear",))
+    ev.put(("loot_clear", settings["family"]))
     report_rebase()
     push_stats()
     log("Stats reset to 0")
@@ -4800,7 +5611,7 @@ LOOT_OVERLAY_SIZES = tuple(n / 10 for n in range(5, 17))     # drops can be 0.5x
 def outline_loot(label, picture):
     """Show overlay: a 'loot' block only counts, so look for its picture here and outline it.
     Never changes what gets counted."""
-    if not settings.get("debug") or not picture:
+    if not settings.get("debug") or not picture or picture.startswith("emoji_"):   # icons only
         return
     try:
         template = _macro_image(picture)
@@ -5142,15 +5953,43 @@ def fisch_auto_setup():
     wait(0.5, scan=False)
 
 
+def config_main_loot(config):
+    """{name: picture} of the main drops in a config's script, also before it has ever run."""
+    if not (is_custom(config) and family_valid(config)):
+        return {}
+    try:
+        with open(custom_path(config), "r", encoding="utf-8-sig") as fh:
+            return main_loot_of(parse_macro(fh.read())[1])
+    except (OSError, UnicodeDecodeError):
+        return {}
+
+
+def main_loot_of(node, found=None):
+    """{name: picture} of every main drop the macro can count, in script order."""
+    found = {} if found is None else found
+    if isinstance(node, (list, tuple)):
+        if len(node) >= 5 and node[0] == "loot":
+            if node[4] == LOOT_MAIN:
+                found[node[1]] = found.get(node[1]) or node[3]
+        else:
+            for child in node:
+                main_loot_of(child, found)
+    return found
+
+
 def macro_main():
     """The macro thread: run the picked macro (.ymir or .rec) as often as Settings > Macros > Repeat says."""
-    global _sct, _monitor, _scale
+    global _sct, _monitor, _scale, run_config
     try:
+        run_config = settings["family"]
         _scale = _screen_scale()     # pictures you added are scaled with it
         _log_overrides()
         _listen_rest.clear()
         title, _mode, program = load_macro_program(settings["family"])
         log(f"Started '{title}' ({loop_summary()})")
+        stat_names.update(STAT_NAMES)
+        ev.put(("stat_names",))
+        ev.put(("loot_seed", main_loot_of(program)))
         done = 0                         # runs finished since Start
         _initial_ran.clear()
 
@@ -5447,7 +6286,7 @@ def rounded_rect(c, x1, y1, x2, y2, r, **kw):
     return c.create_polygon(pts, smooth=True, **kw)
 
 
-class ActionTile(tk.Canvas):
+class ActionTile(ScaledCanvas):
     """
     Control tile: icon top-left, hotkey badge top-right, label bottom-left.
 
@@ -5562,7 +6401,7 @@ class ActionTile(tk.Canvas):
             self.on_click()
 
 
-class Pill(tk.Canvas):
+class Pill(ScaledCanvas):
     """Small rounded status badge with a coloured dot."""
 
     def __init__(self, parent, parent_bg, width=94, height=26):
@@ -5582,7 +6421,7 @@ class Pill(tk.Canvas):
                          font=(App.FONT, 9, "bold"))
 
 
-class ToggleSwitch(tk.Canvas):
+class ToggleSwitch(ScaledCanvas):
     """Modern on/off switch bound to a BooleanVar (replaces the old tick boxes)."""
     ON, OFF, KNOB = "#3b82f6", "#272e40", "#ffffff"
 
@@ -5647,7 +6486,7 @@ def switch_row(parent, text, var, command, bg, fg, sub_font=None, pady=4, locked
     return row
 
 
-class Stepper(tk.Canvas):
+class Stepper(ScaledCanvas):
     """A row of small segments showing which step is running."""
 
     def __init__(self, parent, n_segments, parent_bg, colors):
@@ -5688,7 +6527,7 @@ class MiniHud(tk.Canvas):
     W, H = 300, 116
 
     def __init__(self, parent, name, kind, values):
-        self.s = max(1.0, parent.winfo_fpixels("1i") / 96)
+        self.s = icon_scale(parent)
         w, h = self.px(self.W), self.px(self.H)
         super().__init__(parent, width=w, height=h, bg=App.CARD, highlightthickness=0, bd=0)
         self.name, self.kind, self.values = name, kind, dict(values)
@@ -5696,6 +6535,20 @@ class MiniHud(tk.Canvas):
         self.screen = _mix(App.LOGBG, App.ACCENT, 0.035)
         self.back = crt_glass(self, w, h, self.screen, 0)
         self.tag_photo = tag_image(kind, self.px(17)) if kind else None
+        self.loot = []
+        self.draw()
+
+    def set_loot(self, items):
+        """Main drops as (name, amount, picture): up to four a row, under the four numbers."""
+        if items == self.loot:
+            return
+        rows = (len(items) + 3) // 4
+        grew = rows != (len(self.loot) + 3) // 4
+        self.loot = items
+        if grew:
+            w, h = self.px(self.W), self.px(self.H + 26 * rows)
+            self.configure(height=h)
+            self.back = crt_glass(self, w, h, self.screen, 0)
         self.draw()
 
     def px(self, v):
@@ -5765,14 +6618,26 @@ class MiniHud(tk.Canvas):
                                            weight="bold").measure(value) > col - px(4):
                 size -= 1
             self._text(cx, px(52), value, colour, size, True, "center")
-            self._text(cx, px(70), caption, dim, 7, anchor="center", glow=False)
+            self._text(cx, px(70), stat_names.get(key, caption), dim, 7, anchor="center", glow=False)
+
+        # main loot
+        col = (right - left) / 4
+        for i, (name, amount, picture) in enumerate(self.loot):
+            x, y = left + col * (i % 4) + px(6), px(89 + 26 * (i // 4))
+            img = block_thumb(picture, px(20), px(20), self.screen)
+            if img is not None:
+                self.create_image(x, y, anchor="w", image=img)
+                self._text(x + px(24), y, f"{amount:,}", App.TEXT, 10, True)
+            else:
+                self._text(x, y, self._fit(f"{amount:,} {name}", col - px(8), 8), App.TEXT, 8)
+        drop = px(26 * ((len(self.loot) + 3) // 4))
 
         # progress
         total, index, fraction, text = self.state
         live = App.PILLS["paused"][2] if self.status == "paused" else App.ACCENT
         empty = _mix(self.screen, App.TEXT, 0.13)
         done = _mix(self.screen, live, 0.55)
-        top, bottom = px(83), px(88)
+        top, bottom = px(83) + drop, px(88) + drop
         if 0 < total <= MINI_MAX_SEGMENTS:
             gap = px(3 if total <= 14 else 2)
             seg = (right - left - gap * (total - 1)) / total
@@ -5785,9 +6650,9 @@ class MiniHud(tk.Canvas):
             if fraction > 0:
                 end = left + max(px(6), (right - left) * min(1.0, fraction))
                 self.create_rectangle(left, top, end, bottom, fill=live, outline="")
-        percent = self._text(right, px(102), f"{int(fraction * 100)}%", App.TEXT, 8, True, "e")
+        percent = self._text(right, px(102) + drop, f"{int(fraction * 100)}%", App.TEXT, 8, True, "e")
         room = self.bbox(percent)[0] - px(8) - left
-        self._text(left, px(102), self._fit(text, room, 8), dim, 8, glow=False)
+        self._text(left, px(102) + drop, self._fit(text, room, 8), dim, 8, glow=False)
 
 
 def prepare_window(win):
@@ -5892,6 +6757,7 @@ def remember_window(win, key, keep=("x", "y", "w", "h")):
             win.geometry(f"{cur['w']}x{cur['h']}+{cur['x']}+{cur['y']}")
     except tk.TclError:
         pass
+    win._has_spot = isinstance((mem.get(key) or {}).get("x"), int)
     last = {"geo": None, "job": None}
 
     def save_now():
@@ -5902,7 +6768,8 @@ def remember_window(win, key, keep=("x", "y", "w", "h")):
         new = {k: geo[k] for k in keep}
         if new != mem.get(key):
             mem[key] = new
-            save_stats()
+            win._has_spot = True
+            save_windows()
 
     def on_configure(e):
         if e.widget is not win:
@@ -6018,7 +6885,7 @@ def _nav_pop(win):
         return
     xy = getattr(win, "_nav_xy", None)
     try:
-        if xy:
+        if xy and not getattr(parent, "_has_spot", False):   # it keeps its own place
             parent.geometry(f"+{xy[0]}+{xy[1]}")
         parent.deiconify()
         retitle_window(parent)
@@ -6032,13 +6899,13 @@ def _nav_pop(win):
         app.keep_settings_on_top()
 
 
-class NavBackButton(tk.Canvas):
+class NavBackButton(ScaledCanvas):
     """The big rounded "< Back" button: accent coloured, the arrow slides left on hover."""
     H = 34
 
     def __init__(self, parent, command):
         self.font = tkfont.Font(family=App.FONT, size=10, weight="bold")
-        self.tw = self.font.measure("Back")
+        self.tw = unS(self.font.measure("Back"))
         self.w = 18 + 14 + 8 + self.tw + 18
         super().__init__(parent, width=self.w, height=self.H, bg=App.BG, highlightthickness=0,
                          bd=0, cursor="hand2")
@@ -6078,7 +6945,7 @@ class NavBackButton(tk.Canvas):
         self.create_text(18 + 14 + 8, cy, text="Back", anchor="w", fill=fg, font=self.font)
 
 
-class NavCrumbs(tk.Canvas):
+class NavCrumbs(ScaledCanvas):
     """The path next to the Back button: settings > reconnect > images. Earlier steps are
     clickable (they jump back there), the current one is bold. Long paths shorten with an ellipsis."""
     H = 34
@@ -6102,7 +6969,7 @@ class NavCrumbs(tk.Canvas):
         def total(idx):
             t = 2 * pad
             for k, i in enumerate(idx):
-                t += (self.bold if i == n - 1 else self.norm).measure(
+                t += (1 / UI_SCALE) * (self.bold if i == n - 1 else self.norm).measure(
                     "\u2026" if i < 0 else self.labels[i]) + (sep if k else 0)
             return t
         while total(shown) > width and len([i for i in shown if i >= 0]) > 2:
@@ -6128,7 +6995,7 @@ class NavCrumbs(tk.Canvas):
                 x += 11
             tid = self.create_text(x, cy, text=text, anchor="w", fill=App.TEXT if last else App.SUB,
                                    font=fnt)
-            x += fnt.measure(text)
+            x += fnt.measure(text) / UI_SCALE
             if not last and i >= 0:
                 self.tag_bind(tid, "<Enter>", lambda _e, t=tid: (
                     self.itemconfigure(t, fill=App.TEXT, font=self.under),
@@ -6154,7 +7021,7 @@ def nav_attach(child, label, app):
         st.append((sw, "settings"))
     _nav["app"] = app
     parent = st[-1][0]
-    pos = _win_pos(parent)
+    pos = None if getattr(child, "_has_spot", False) else _win_pos(parent)
     st.append((child, label))
     child._nav_xy = pos
     try:
@@ -6173,12 +7040,12 @@ def nav_attach(child, label, app):
     else:
         head.pack(side="top", fill="x")
     row = tk.Frame(head, bg=App.BG)
-    row.pack(fill="x", padx=18, pady=(12, 10))
+    row.pack(fill="x", padx=S(18), pady=(S(12), S(10)))
     NavBackButton(row, lambda: nav_back(child)).pack(side="left")
     crumbs = NavCrumbs(row, [lab for _w, lab in st],
                        lambda k: nav_jump(child, k))
-    crumbs.pack(side="left", fill="x", expand=True, padx=(10, 0))
-    tk.Frame(head, bg=App.BORDER, height=1).pack(fill="x", padx=18)   # thin divider under the bar
+    crumbs.pack(side="left", fill="x", expand=True, padx=(S(10), 0))
+    tk.Frame(head, bg=App.BORDER, height=S(1)).pack(fill="x", padx=S(18))   # thin divider under the bar
     child.bind("<Alt-Left>", lambda _e: nav_back(child), add="+")
 
     def moved(e):
@@ -6239,7 +7106,7 @@ def toggle_collapse(win):
         if not st["on"]:
             st.update(h=win.winfo_height(), min=win.minsize(), max=win.maxsize(),
                       title=win.title())
-            win.minsize(st["min"][0], 1)             # lift the minimum height while collapsed
+            win.minsize(st["min"][0], S(1))             # lift the minimum height while collapsed
             _build_collapsed_strip(win, st)          # covers the content before it shrinks
             win.update_idletasks()
 
@@ -6315,12 +7182,12 @@ def _build_collapsed_strip(win, st):
     pill_hover = mix_color(accent, "#ffffff", 0.22)
     pill_font = (App.FONT, 9, "bold")
     pill_text = "Expand  \u25be"
-    pill_w = tkfont.Font(font=pill_font).measure(pill_text) + 30
+    pill_w = tkfont.Font(font=pill_font).measure(pill_text) / UI_SCALE + 30
     hov = {"on": False}
 
     strip = tk.Frame(win, bg=win_bg)
     strip.place(x=0, y=0, relwidth=1, relheight=1)
-    cv = tk.Canvas(strip, height=H, bg=bg_idle, highlightthickness=0, bd=0, cursor="hand2")
+    cv = ScaledCanvas(strip, height=H, bg=bg_idle, highlightthickness=0, bd=0, cursor="hand2")
     cv.place(x=0, y=0, relwidth=1, height=H)
 
     def draw(_e=None):
@@ -6628,7 +7495,7 @@ def crt_glass(master, w, h, screen, radius):
     return tk.PhotoImage(master=master, data=base64.b64encode(png.tobytes()))
 
 
-class CrtScreen(tk.Canvas):
+class CrtScreen(ScaledCanvas):
     """The activity log drawn like an old monitor: scanlines, dark edges, a soft glow and a
     blinking cursor. *source* is a Text widget (never shown) that holds the lines and colours."""
     PAD_X, PAD_Y, RADIUS, BLINK_MS = 14, 11, 4, 530
@@ -6636,7 +7503,7 @@ class CrtScreen(tk.Canvas):
     def __init__(self, parent, source):
         self.font = tkfont.Font(family=App.MONO, size=9)
         self.bold = tkfont.Font(family=App.MONO, size=9, weight="bold")
-        self.line_h = self.font.metrics("linespace") + 3
+        self.line_h = round(unS(self.font.metrics("linespace"))) + 3
         super().__init__(parent, width=1, height=8 * self.line_h + 2 * self.PAD_Y, bg=App.CARD,
                          highlightthickness=0, bd=0)
         self.source = source
@@ -6699,7 +7566,7 @@ class CrtScreen(tk.Canvas):
         if w < 8 or h < 8:
             return
 
-        self.back = crt_glass(self, w, h, self.screen, self.RADIUS)
+        self.back = crt_glass(self, S(w), S(h), self.screen, S(self.RADIUS))
         self._schedule()
 
     def _rows(self, width):
@@ -6753,8 +7620,8 @@ class CrtScreen(tk.Canvas):
         self.cursor = None
         w, h = self.winfo_width(), self.winfo_height()
         self.create_image(0, 0, anchor="nw", image=self.back)
-        char_w = max(1, self.font.measure("0"))
-        rows = self._rows(max(10, (w - 2 * self.PAD_X) // char_w))
+        char_w = max(1, self.font.measure("0") / UI_SCALE)
+        rows = self._rows(max(10, int((w - 2 * self.PAD_X) // char_w)))
         if not rows:
             self._glow(w // 2, h // 2, f"No activity yet\nPress {START_KEY.upper()} to run your macro",
                        _mix(self.screen, App.TEXT, 0.5), self.font, justify="center")
@@ -6803,11 +7670,11 @@ class Picker(tk.Frame):
         if pic:
             lbl = tk.Label(row, image=pic, bg=bg)
             lbl.image = pic
-            lbl.pack(side="left", padx=(8, 0))
+            lbl.pack(side="left", padx=(S(8), 0))
         tk.Label(row, text=value, font=(App.FONT, 10, "bold"), fg=App.TEXT, bg=bg).pack(
-            side="left", padx=(8, 0), pady=6)
+            side="left", padx=(S(8), 0), pady=S(6))
         tk.Label(row, text=arrow or note, font=(App.FONT, 8), fg=App.SUB, bg=bg).pack(
-            side="right", padx=10)
+            side="right", padx=S(10))
         return row
 
     def bind_all_parts(self, widget, event, func):
@@ -6820,7 +7687,7 @@ class Picker(tk.Frame):
             child.destroy()
         item = next((i for i in self.items if i[0] == self.var.get()), self.items[0])
         row = self.row(self, item, App.LOGBG, arrow="\u25be")
-        row.pack(fill="x", ipadx=30)
+        row.pack(fill="x", ipadx=S(30))
         self.bind_all_parts(row, "<Button-1>", self.toggle)
 
     def close(self, _e=None):
@@ -6903,8 +7770,8 @@ class App:
         except (tk.TclError, OSError):
             pass  # no icon file: keep the default window icon
         root.configure(bg=self.BG)
-        root.geometry("430x720+20+20")  # top-left
-        root.minsize(400, 600)
+        root.geometry(f"{S(430)}x{S(720)}+20+20")  # top-left
+        root.minsize(S(400), S(600))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         try:
@@ -6918,12 +7785,12 @@ class App:
         # size the window to what the content really needs (fonts get bigger with
         # Windows display scaling), so nothing is cut off when it opens
         root.update_idletasks()
-        w = max(430, root.winfo_reqwidth())
-        h = max(720, root.winfo_reqheight())
-        min_h = max(520, h - 160)
+        w = max(S(430), root.winfo_reqwidth())
+        h = max(S(720), root.winfo_reqheight())
+        min_h = max(S(520), h - S(160))
         w, h, x, y = self.restore_geometry(w, h, min_h)   # last size / spot (default: top-left)
         root.geometry(f"{w}x{h}+{x}+{y}")
-        root.minsize(400, min_h)
+        root.minsize(S(400), min_h)
         style_title_bar(root, self.BG)
         reveal_window(root)
         enable_file_drop(root, self.add_macro_files)      # drop a .ymir / .rec anywhere on the window
@@ -7033,17 +7900,17 @@ class App:
     def card(self, title=None, expand=False, pad=(18, 14)):
         outer = tk.Frame(self.root, bg=self.CARD, highlightbackground=self.BORDER,
                          highlightthickness=self.CARD_BW)
-        outer.pack(fill="both" if expand else "x", expand=expand, padx=16, pady=6)
+        outer.pack(fill="both" if expand else "x", expand=expand, padx=S(16), pady=S(6))
         inner = tk.Frame(outer, bg=self.CARD)
         inner.pack(fill="both", expand=True, padx=pad[0], pady=pad[1])
         if title:
             tk.Label(inner, text=title, font=(App.FONT, 8, "bold"), fg=self.SUB,
-                     bg=self.CARD, anchor="w").pack(fill="x", pady=(0, 10))
+                     bg=self.CARD, anchor="w").pack(fill="x", pady=(0, S(10)))
         return inner
 
     def build_header(self):
         head = tk.Frame(self.root, bg=self.BG)
-        head.pack(fill="x", padx=18, pady=(16, 8))
+        head.pack(fill="x", padx=S(18), pady=(S(16), S(8)))
         self.logo_img = None  # keep a reference, or tkinter drops the image
         try:
             logo_path = asset_path(LOGO_FILE)
@@ -7065,11 +7932,11 @@ class App:
     def build_macro_bar(self):
         """The macro picker: the one thing you do most. Dropdown + New + Edit."""
         row = tk.Frame(self.root, bg=self.BG)
-        row.pack(fill="x", padx=16, pady=(2, 6))
+        row.pack(fill="x", padx=S(16), pady=(S(2), S(6)))
         self.macro_dd = ModernDropdown(row, family_items(), settings["family"],
                                        self.on_macro_pick, provider=family_items)
         self.macro_group = IconButtonGroup(row)
-        self.macro_group.pack(side="right", fill="y", padx=(8, 0))
+        self.macro_group.pack(side="right", fill="y", padx=(S(8), 0))
         self.macro_dd.pack(side="left", fill="x", expand=True)     # packed last: it is what shrinks
         self.macro_group.add("plus", self.open_add_macro)
         self.macro_group.add("list", self.open_manage_macros)
@@ -7080,7 +7947,7 @@ class App:
     def update_macro_edit(self):
         """The pencil edits the picked macro: greyed out for recordings / when nothing is picked."""
         try:
-            self.macro_edit_btn.set_enabled(is_custom(settings["family"]) and not is_builtin(settings["family"]))
+            self.macro_edit_btn.set_enabled(is_custom(settings["family"]))
         except (tk.TclError, AttributeError):
             pass
 
@@ -7222,29 +8089,35 @@ class App:
             self.add_log(f"Added {name}", "good")
         return True
 
+    def ask_pack(self, path):
+        """Ask about a .ymirpack inside the Add a macro window (opened if needed)."""
+        self.open_add_macro()
+        self.add_win.ask_pack(path)
+
+    def pack_summary(self, path):
+        """What a .ymirpack contains -> (name, details, warning). Raises if it is not a pack."""
+        text, manifest, names = read_pack(path)
+        meta = {m.group(1).lower(): m.group(2).strip()
+                for m in (MACRO_HEADER_RE.match(x.strip()) for x in text.splitlines()) if m}
+        recs = sum(n.startswith("rec/") for n in names)
+        details = (f"Author: {meta.get('author') or 'unknown'}\n"
+                   f"Pictures: {sum(n.startswith('images/') for n in names)}    Recordings: {recs}    "
+                   f"Guide: {'yes' if 'guide.md' in names else 'no'}")
+        warning = ("A macro can press keys and click anywhere on your PC. Only add it if you trust "
+                   "the person who sent it.")
+        height = manifest.get("screen_height")
+        mine = round(_screen_scale() * BASE_HEIGHT)
+        if recs and height and height != mine:
+            warning += (f"\n\nIts recordings were shared from a {height}p screen and yours is "
+                        f"{mine}p, so their clicks may miss.")
+        return meta.get("name") or os.path.basename(path), details, warning
+
     def add_pack_file(self, path):
-        """Show what a .ymirpack contains, and unpack it when the person agrees."""
-        short = os.path.basename(path)
+        """Unpack a .ymirpack the person has agreed to."""
         try:
-            text, manifest, names = read_pack(path)
-            meta = {m.group(1).lower(): m.group(2).strip()
-                    for m in (MACRO_HEADER_RE.match(x.strip()) for x in text.splitlines()) if m}
-            recs = sum(n.startswith("rec/") for n in names)
-            info = [f"Name: {meta.get('name') or short}", f"Author: {meta.get('author') or 'unknown'}",
-                    f"Pictures: {sum(n.startswith('images/') for n in names)}    Recordings: {recs}    "
-                    f"Guide: {'yes' if 'guide.md' in names else 'no'}", "",
-                    "A macro can press keys and click anywhere on your PC. Only add it if you trust "
-                    "the person who sent it."]
-            height = manifest.get("screen_height")
-            mine = round(_screen_scale() * BASE_HEIGHT)
-            if recs and height and height != mine:
-                info.append(f"\nIts recordings were shared from a {height}p screen and yours is "
-                            f"{mine}p, so their clicks may miss.")
-            if not messagebox.askyesno("ymir - add macro pack", "\n".join(info), parent=self.root):
-                return False
             name = import_pack(path)
         except Exception as e:  # noqa: BLE001
-            self.add_log(f"Error: could not add {short}: {e}")
+            self.add_log(f"Error: could not add {os.path.basename(path)}: {e}")
             return False
         self.on_macro_pick(CUSTOM_PREFIX + name)
         self.refresh_macro_bar()
@@ -7263,7 +8136,8 @@ class App:
             elif ext == REC_EXT:
                 ok = self.add_rec_file(p)
             elif ext == PACK_EXT:
-                ok = self.add_pack_file(str(p))
+                self.ask_pack(str(p))       # counted once the person answers
+                continue
             else:
                 self.add_log(f"Skipped {os.path.basename(str(p))}: only {MACRO_EXT}, {REC_EXT} and {PACK_EXT} files can be added")
                 ok = False
@@ -7283,9 +8157,10 @@ class App:
         self.outline, self.outline_at = [], None
         self.outline_status = {}
         self.outline_hud = None
+        self.outline_notes = None
 
     GLASS, EDGE, INK, MUTED = "#10121a", "#2b3040", "#eef0f6", "#8b90a3"
-    CYAN, GREEN, AMBER = "#5eead4", "#4ade80", "#fbbf24"
+    CYAN, GREEN, AMBER, PINK = "#5eead4", "#4ade80", "#fbbf24", "#ff5fb8"
     CLEAR = "#010203"               # see-through on Windows (rounded corners)
 
     def update_outline(self):
@@ -7299,7 +8174,8 @@ class App:
                 and custom_macro_is_fisch(key)):
             self.clear_outline()
             return
-        if getattr(self, "outline_at", None) == region:
+        music = cfg["rodtype"] == ARIA and cfg["music"] == "On"
+        if getattr(self, "outline_at", None) == (region, music):
             return
         self.clear_outline()
         left, top, width, height = macro_monitor_rect(self.root)
@@ -7380,8 +8256,59 @@ class App:
 
         hud_w = max(240, min(w, 520))
         hud_y = min(y + h + 40, top + height - 36)
-        self.outline_hud = panel(hud_w, 30, x + (w - hud_w) // 2, hud_y, 0.9)
-        self.outline_at = region
+        hud_h = 46 if music else 30
+        hud_y = min(hud_y, top + height - hud_h - 6)
+        self.outline_hud = panel(hud_w, hud_h, x + (w - hud_w) // 2, hud_y, 0.9)
+
+        self.outline_notes = None
+        if music and IS_WIN:            # needs a see-through window
+            _zx, zy, _zw, zh = note_zone(region)
+            nh = max(1, int(height * zh / 100))
+            win = window(self.CLEAR, 1.0)
+            cv = tk.Canvas(win, width=w, height=nh, bg=self.CLEAR, highlightthickness=0, bd=0)
+            cv.pack()
+            win.geometry(f"{w}x{nh}+{x}+{top + int(height * zy / 100)}")
+            pass_clicks(win)
+            try:                        # keep our own drawing out of the macro's screenshots
+                user32 = ctypes.windll.user32
+                user32.SetWindowDisplayAffinity(user32.GetParent(win.winfo_id()) or win.winfo_id(), 0x11)
+            except Exception:  # noqa: BLE001
+                pass
+            self.outline_notes = cv
+            self.note_tick(cv)
+        self.outline_at = (region, music)
+
+    def note_tick(self, over):
+        """Moves the note boxes about 30 times a second, between the macro's own looks."""
+        if over is not getattr(self, "outline_notes", None):
+            return                      # the overlay was closed or rebuilt
+        try:
+            live = reel_status_text() in ("Minigame: reeling", "Fish bit!")
+            notes = list(_reel_state.get("notes", [])) if live else []
+            ow, oh = int(over.cget("width")), int(over.cget("height"))
+            pool = getattr(over, "pool", None)
+            if pool is None:
+                pool = over.pool = []
+            while len(pool) < len(notes):
+                pool.append((over.create_rectangle(0, 0, 0, 0, outline=self.PINK, width=2),
+                             over.create_line(0, 0, 0, 0, fill=self.PINK, width=2)))
+            now = time.time()
+            for i, (box, line) in enumerate(pool):
+                if i >= len(notes):
+                    over.itemconfigure(box, state="hidden")
+                    over.itemconfigure(line, state="hidden")
+                    continue
+                nx, ny, nw, nh, vy, seen_at = notes[i]
+                ny = min(1.0, ny + vy * min(0.25, max(0.0, now - seen_at)))   # where it is by now
+                px, py = nx * ow, ny * oh
+                rx, ry = nw * ow / 2 + 5, nh * oh / 2 + 5
+                over.coords(box, px - rx, py - ry, px + rx, py + ry)
+                over.coords(line, px, py + ry, px, oh)
+                over.itemconfigure(box, state="normal")
+                over.itemconfigure(line, state="normal")
+            self.root.after(33, self.note_tick, over)
+        except tk.TclError:
+            pass
 
     def update_outline_status(self):
         status = getattr(self, "outline_status", {})
@@ -7390,7 +8317,7 @@ class App:
             cv = status["cv"]
             if text.startswith(("Caught", "Fish caught")):
                 colour = self.GREEN
-            elif text in ("Fish bit!", "Shake minigame", "Waiting for a bite", "Casting"):
+            elif text in ("Fish bit!", "Shaking", "Waiting for a bite", "Casting"):
                 colour = self.AMBER
             elif text.startswith("Minigame"):
                 colour = self.CYAN
@@ -7415,6 +8342,10 @@ class App:
         left, span = 14, bw - 28
         rounded_rect(cv, left, 11, left + span, 19, 4, fill="#252a39", outline="", tags="live")
         data = _reel_state.get("hud")
+        notes = _reel_state.get("notes", []) if text in ("Minigame: reeling", "Fish bit!") else []
+        for note in notes:
+            cv.create_text(left + note[0] * span, 34, text="\u266a", fill=self.PINK,
+                           font=(App.FONT, 13, "bold"), tags="live")
         if data and text in ("Minigame: reeling", "Fish bit!"):
             centre, size, fish, held = data
             a = left + max(0.0, centre - size / 2) * span
@@ -7425,10 +8356,19 @@ class App:
                 fx = left + fish * span
                 cv.create_line(fx, 5, fx, 25, fill=self.GREEN, width=3, capstyle="round", tags="live")
 
+    def show_stat_names(self):
+        for key, name in stat_names.items():
+            self.stat_captions[key].configure(text=name)
+
     def refresh_macro_bar(self):
         """The picked macro or the list of macros changed (here or in Settings)."""
         try:
             self.macro_dd.set_items(family_items(), settings["family"])
+            if (settings["family"] != getattr(self, "loot_shown", None)       # or the script was edited
+                    or config_main_loot(settings["family"]) != self.loot_zero):
+                use_config_names(settings["family"])
+                self.show_stat_names()
+                self.draw_loot()
             self.update_macro_edit()
             self.update_outline()
             if not running() and self.now_title.cget("text") == "Not running":
@@ -7454,13 +8394,17 @@ class App:
         for w in box.winfo_children():
             w.destroy()
         self.loot_images = []
+        self.loot_shown = settings["family"]
+        self.loot_zero = config_main_loot(self.loot_shown)
+        loot_items = {n: [0, pic, LOOT_MAIN] for n, pic in self.loot_zero.items()}
+        loot_items.update(loot_of(self.loot_shown))
         main = [(n, v) for n, v in loot_items.items() if v[2] == LOOT_MAIN]
         extra = [(n, v) for n, v in loot_items.items() if v[2] != LOOT_MAIN]
         if not (main or extra):
             box.pack_forget()
             return
-        box.pack(fill="x", pady=(10, 0))
-        tk.Frame(box, height=1, bg=self.BORDER).pack(fill="x", pady=(0, 10))
+        box.pack(fill="x", pady=(S(10), 0))
+        tk.Frame(box, height=S(1), bg=self.BORDER).pack(fill="x", pady=(0, S(10)))
 
         per_row = min(4, len(main))
         for r0 in range(0, len(main), 4):
@@ -7470,19 +8414,19 @@ class App:
                 row.grid_columnconfigure(i * 2, weight=1, uniform="lootcol")
             for i, (name, (amount, picture, _kind)) in enumerate(main[r0:r0 + 4]):
                 if i:
-                    tk.Frame(row, width=1, bg=self.BORDER).grid(row=0, column=i * 2 - 1, sticky="ns", pady=2)
+                    tk.Frame(row, width=S(1), bg=self.BORDER).grid(row=0, column=i * 2 - 1, sticky="ns", pady=S(2))
                 cell = tk.Frame(row, bg=self.CARD)
                 cell.grid(row=0, column=i * 2)
                 img = self._loot_thumb(picture, 30)
                 if img is not None:
-                    tk.Label(cell, image=img, bg=self.CARD, bd=0).pack(side="left", padx=(0, 8))
+                    tk.Label(cell, image=img, bg=self.CARD, bd=0).pack(side="left", padx=(0, S(8)))
                 txt = tk.Frame(cell, bg=self.CARD)
                 txt.pack(side="left")
                 tk.Label(txt, text=f"{amount:,}", font=(App.FONT, 16, "bold"), fg=self.TEXT,
                          bg=self.CARD).pack()
                 short = name if len(name) <= 11 else name[:10] + "\u2026"
                 tk.Label(txt, text=short.upper(), font=(App.FONT, 7, "bold"), fg=self.SUB,
-                         bg=self.CARD).pack(pady=(1, 0))
+                         bg=self.CARD).pack(pady=(S(1), 0))
 
         if not extra:
             return
@@ -7493,7 +8437,7 @@ class App:
         lbl.pack(side="left")
         chev = block_icon(bar, "chev_up" if self.loot_open else "chev_down", 14, self.SUB, self.CARD)
         chev.configure(cursor="hand2")
-        chev.pack(side="left", padx=(4, 0))
+        chev.pack(side="left", padx=(S(4), 0))
 
         def toggle(_e=None):
             self.loot_open = not self.loot_open
@@ -7502,24 +8446,24 @@ class App:
             w.bind("<Button-1>", toggle)
         if not self.loot_open:
             return
-        lst = tk.Frame(box, bg=self.LOGBG, padx=10, pady=6)
-        lst.pack(fill="x", pady=(6, 0))
+        lst = tk.Frame(box, bg=self.LOGBG, padx=S(10), pady=S(6))
+        lst.pack(fill="x", pady=(S(6), 0))
         for name, (amount, picture, _kind) in extra[:8]:
             line = tk.Frame(lst, bg=self.LOGBG)
-            line.pack(fill="x", pady=2)
+            line.pack(fill="x", pady=S(2))
             img = self._loot_thumb(picture, 20)
-            slot = tk.Frame(line, bg=self.LOGBG, width=24, height=20)
+            slot = tk.Frame(line, bg=self.LOGBG, width=S(24), height=S(20))
             slot.pack(side="left")
             slot.pack_propagate(False)
             if img is not None:
                 tk.Label(slot, image=img, bg=self.LOGBG, bd=0).pack(expand=True)
             tk.Label(line, text=name, font=(App.FONT, 9), fg=self.TEXT, bg=self.LOGBG,
-                     anchor="w").pack(side="left", padx=(6, 0))
+                     anchor="w").pack(side="left", padx=(S(6), 0))
             tk.Label(line, text=f"{amount:,}", font=(App.FONT, 9, "bold"), fg=self.TEXT,
                      bg=self.LOGBG).pack(side="right")
         if len(extra) > 8:
             tk.Label(lst, text=f"+ {len(extra) - 8} more", font=(App.FONT, 8), fg=self.SUB,
-                     bg=self.LOGBG, anchor="w").pack(fill="x", pady=(2, 0))
+                     bg=self.LOGBG, anchor="w").pack(fill="x", pady=(S(2), 0))
 
     def toggle_record(self):
         """Record button (or F8 while no macro is picked): ask which format, then record."""
@@ -7551,9 +8495,9 @@ class App:
         ind = tk.Toplevel(self.root)
         ind.overrideredirect(True)
         ind.attributes("-topmost", True)
-        label = tk.Label(ind, font=(App.FONT, 11, "bold"), fg="#ffffff", bg="#111111", padx=14, pady=8, width=34)
+        label = tk.Label(ind, font=(App.FONT, 11, "bold"), fg="#ffffff", bg="#111111", padx=S(14), pady=S(8), width=34)
         label.pack(side="left")
-        stop = tk.Label(ind, text="Stop", fg="#ffffff", bg="#ef4444", padx=12, pady=8, cursor="hand2")
+        stop = tk.Label(ind, text="Stop", fg="#ffffff", bg="#ef4444", padx=S(12), pady=S(8), cursor="hand2")
         stop.pack(side="left", fill="y")
         stop.bind("<Button-1>", lambda _e: setattr(rec, "stop_requested", True))
         ind.update_idletasks()
@@ -7641,7 +8585,7 @@ class App:
 
     def build_controls(self):
         row = tk.Frame(self.root, bg=self.BG)
-        row.pack(side="bottom", fill="x", padx=16, pady=(5, 5))
+        row.pack(side="bottom", fill="x", padx=S(16), pady=(S(5), S(5)))
         for col in range(3):
             row.columnconfigure(col, weight=1, uniform="tiles")
 
@@ -7669,16 +8613,16 @@ class App:
         self.step_count.pack(side="right")
         self.now_detail = tk.Label(c, text=self.idle_hint(), font=(App.FONT, 10),
                                    fg=self.SUB, bg=self.CARD, anchor="w",
-                                   justify="left", wraplength=380)
-        self.now_detail.pack(fill="x", pady=(2, 12))
+                                   justify="left", wraplength=S(380))
+        self.now_detail.pack(fill="x", pady=(S(2), S(12)))
         self.now_detail.bind("<Configure>", lambda e: self.now_detail.configure(wraplength=max(200, e.width - 4)))
         self.stepper = Stepper(c, len(step_names()), self.CARD,
                                (self.STEP_DONE, self.ACCENT_SOFT, self.STEP_PENDING))
         self.stepper.pack(fill="x")
 
     def build_stats(self):
-        self.overview_line = tk.Frame(self.now_box, height=1, bg=self.BORDER)
-        self.overview_line.pack(fill="x", pady=(14, 12))
+        self.overview_line = tk.Frame(self.now_box, height=S(1), bg=self.BORDER)
+        self.overview_line.pack(fill="x", pady=(S(14), S(12)))
         c = self.stats_box = tk.Frame(self.overview, bg=self.CARD)
         c.pack(fill="x")
         row = tk.Frame(c, bg=self.CARD)
@@ -7687,13 +8631,13 @@ class App:
         self.stat_captions = {}
         items = (("runs", "Runs"), ("errors", "Errors"), ("run_last", "Last run"),
                  ("run_time", "Total time"))
-        px = max(16, round(16 * max(1.0, self.root.winfo_fpixels("1i") / 96)))
+        px = max(16, round(16 * icon_scale(self.root)))
         self.reset_img = trash_icon(self.SUB, px)
         self.reset_img_hot = trash_icon("#f87171", px) or self.reset_img
         self.reset_btn = tk.Label(row, image=self.reset_img, bg=self.CARD, bd=0, cursor="hand2",
                                   text="" if self.reset_img is not None else "\u25a0",
                                   fg=self.SUB, font=(App.FONT, 12))
-        self.reset_btn.pack(side="right", padx=(6, 0))
+        self.reset_btn.pack(side="right", padx=(S(6), 0))
         self.reset_btn.bind("<Button-1>", self.on_reset_click)
         self.reset_btn.bind("<Enter>", lambda _e: self._paint_reset(True))
         self.reset_btn.bind("<Leave>", lambda _e: self._paint_reset(False))
@@ -7705,9 +8649,9 @@ class App:
                            font=(App.FONT, 16, "bold"),
                            fg=colors.get(key, self.TEXT), bg=self.CARD)
             val.pack()
-            cap = tk.Label(box, text=caption, font=(App.FONT, 8), fg=self.SUB,
+            cap = tk.Label(box, text=stat_names.get(key, caption), font=(App.FONT, 8), fg=self.SUB,
                            bg=self.CARD)
-            cap.pack(pady=(1, 0))
+            cap.pack(pady=(S(1), 0))
             self.stat_captions[key] = cap
             self.stat_labels[key] = val
         # loot: main drops as counters, extra drops folded under "Details"
@@ -7719,7 +8663,7 @@ class App:
     def build_log_pane(self):
         """The activity log card, filling the rest of the window."""
         outer = tk.Frame(self.root, bg=self.BG)
-        outer.pack(fill="both", expand=True, padx=16, pady=6)
+        outer.pack(fill="both", expand=True, padx=S(16), pady=S(6))
         log_host = tk.Frame(outer, bg=self.CARD, highlightbackground=self.BORDER,
                             highlightthickness=self.CARD_BW)
         log_host.pack(fill="both", expand=True)
@@ -7773,9 +8717,9 @@ class App:
             c = self.card("ACTIVITY", expand=True)
         else:
             c = tk.Frame(parent, bg=self.CARD)
-            c.pack(fill="both", expand=True, padx=18, pady=(10, 10))
+            c.pack(fill="both", expand=True, padx=S(18), pady=(S(10), S(10)))
             head = tk.Frame(c, bg=self.CARD)
-            head.pack(fill="x", pady=(0, 8))
+            head.pack(fill="x", pady=(0, S(8)))
             tk.Label(head, text="Activity", font=(App.FONT, 9, "bold"), fg=self.TEXT,
                      bg=self.CARD).pack(side="left")
             clear = tk.Label(head, text="Clear", font=(App.FONT, 8), fg=self.SUB, bg=self.CARD,
@@ -7830,8 +8774,8 @@ class App:
 
     def build_footer(self):
         foot = tk.Frame(self.root, bg=self.BG)
-        foot.pack(side="bottom", fill="x", padx=18, pady=(8, 12))
-        tk.Frame(self.root, height=1, bg=self.BORDER).pack(side="bottom", fill="x", padx=16)
+        foot.pack(side="bottom", fill="x", padx=S(18), pady=(S(8), S(12)))
+        tk.Frame(self.root, height=S(1), bg=self.BORDER).pack(side="bottom", fill="x", padx=S(16))
         self.topmost = tk.BooleanVar(value=bool(settings.get("always_on_top")))
         self.root.attributes("-topmost", self.topmost.get())     # restore the saved state
         left = tk.Frame(foot, bg=self.BG)
@@ -7840,13 +8784,13 @@ class App:
         sw.pack(side="left")
         lbl = tk.Label(left, text="Always on top", font=(App.FONT, 9), fg=self.SUB,
                        bg=self.BG, cursor="hand2")
-        lbl.pack(side="left", padx=(8, 0))
+        lbl.pack(side="left", padx=(S(8), 0))
         lbl.bind("<Button-1>", sw.flip)
         tk.Label(left, text=VERSION, font=(App.FONT, 9), fg=self.SUB,
-                 bg=self.BG).pack(side="left", padx=(14, 0))
+                 bg=self.BG).pack(side="left", padx=(S(14), 0))
         upd = tk.Label(left, text="\u21bb  Updates", font=(App.FONT, 9), fg=self.SUB,
                        bg=self.BG, cursor="hand2")
-        upd.pack(side="left", padx=(14, 0))
+        upd.pack(side="left", padx=(S(14), 0))
         upd.bind("<Button-1>", lambda _e: start_update_check(manual=True))
         upd.bind("<Enter>", lambda _e: upd.configure(fg=self.TEXT))
         upd.bind("<Leave>", lambda _e: upd.configure(fg=self.SUB))
@@ -7923,15 +8867,22 @@ class App:
             self.progress = e[1]
             if self.mini is not None:
                 self.mini_bar.show(*e[1])
+        elif kind == "stat_names":
+            config_names[run_config] = dict(stat_names)
+            self.show_stat_names()
+        elif kind == "loot_seed":
+            self.loot_seed = e[1]
         elif kind == "loot_clear":
-            loot_items.clear()
+            loot_of(e[1]).clear()
             self.draw_loot()
+            save_stats()
         elif kind == "loot":
-            item = loot_items.setdefault(e[1], [0, "", LOOT_MAIN])
+            item = loot_of(run_config).setdefault(e[1], [0, "", LOOT_MAIN])
             item[0] += e[2]
             item[1] = e[3] or item[1]
             item[2] = e[4] if len(e) > 4 else item[2]
             self.draw_loot()
+            save_stats()
             self.add_log(f"Loot: +{e[2]} {e[1]}")
         elif kind == "now":
             self.now_title.configure(text=e[1])
@@ -8021,6 +8972,9 @@ class App:
         if self.mini is not None:      # the mini bar mirrors the window's numbers
             for key, _caption in self.MINI_ITEMS:
                 self.mini_bar.set_value(key, self.stat_labels[key].cget("text"))
+            shown = {n: (n, 0, pic) for n, pic in getattr(self, "loot_seed", {}).items()}
+            shown.update({n: (n, v[0], v[1]) for n, v in loot_of(run_config).items() if v[2] == LOOT_MAIN})
+            self.mini_bar.set_loot(list(shown.values()))
         self.root.after(100, self.pump)
 
     # ----- mini stats bar (instead of the window while the macro runs) -----
@@ -8141,7 +9095,7 @@ class App:
         vx, vy = r.winfo_vrootx(), r.winfo_vrooty()
         vw = max(r.winfo_vrootwidth(), r.winfo_screenwidth())
         vh = max(r.winfo_vrootheight(), r.winfo_screenheight())
-        w = min(max(win["w"], 400), vw)
+        w = min(max(win["w"], S(400)), vw)
         h = min(max(win["h"], min_h), vh)
         # keep a good part of the window (and its title bar) on a screen, e.g. after a
         # monitor was unplugged
@@ -8173,7 +9127,7 @@ class App:
         new = {"x": x, "y": y, "w": w, "h": h}
         if new != settings.get("window"):
             settings["window"] = new
-            save_stats()
+            save_windows()
 
     def on_close(self):
         if self.geo_job:
@@ -8199,7 +9153,7 @@ class KeyButton(tk.Label):
     NORMAL, HOVER, CAPTURE = "#1a1e29", "#212637", "#16254a"
 
     def __init__(self, parent, key, on_click):
-        super().__init__(parent, width=14, font=(App.FONT, 9, "bold"), bd=0, pady=5,
+        super().__init__(parent, width=14, font=(App.FONT, 9, "bold"), bd=0, pady=S(5),
                          cursor="hand2", highlightthickness=1)
         self.capturing = False
         self.show_key(key)
@@ -8218,7 +9172,7 @@ class KeyButton(tk.Label):
                        highlightbackground=App.ACCENT_LINE, highlightcolor=App.ACCENT_LINE)
 
 
-class IconButton(tk.Canvas):
+class IconButton(ScaledCanvas):
     """One square button of the IconButtonGroup, drawn with a smooth icon:
     kind 'plus' (new macro), 'folder' (open a .rec recording) or 'edit' (a pencil)."""
     W = 42
@@ -8247,7 +9201,7 @@ class IconButton(tk.Canvas):
         self.delete("all")
         hot = self.hot and self.enabled
         self.configure(bg=ModernDropdown.HOVER if hot else ModernDropdown.BG)
-        scale = max(1.0, self.winfo_fpixels("1i") / 96)
+        scale = icon_scale(self)
         color = "#7fb0ff" if hot else ModernDropdown.ACCENT
         if not self.enabled:
             color = ModernDropdown.SUB
@@ -8275,7 +9229,7 @@ class IconButtonGroup(tk.Frame):
 
     def add(self, kind, command, visible=True):
         btn = IconButton(self, kind, command)
-        div = tk.Frame(self, bg=ModernDropdown.EDGE, width=1)
+        div = tk.Frame(self, bg=ModernDropdown.EDGE, width=S(1))
         for w in (btn,):
             w.bind("<Enter>", lambda _e: self._edge(True), add="+")
             w.bind("<Leave>", lambda _e: self._edge(False), add="+")
@@ -8308,7 +9262,7 @@ class ActionBar(tk.Frame):
     """One bordered row of equal-width buttons, each an icon with its name under it."""
 
     def __init__(self, parent):
-        super().__init__(parent, bg=ModernDropdown.EDGE, padx=1, pady=1)
+        super().__init__(parent, bg=ModernDropdown.EDGE, padx=S(1), pady=S(1))
         self.count = 0
 
     def add(self, kind, text, command):
@@ -8324,9 +9278,9 @@ class ActionCell(tk.Frame):
         super().__init__(parent, bg=ModernDropdown.BG, cursor="hand2")
         self.kind, self.command, self.enabled, self.hot = kind, command, True, False
         self.icon = tk.Label(self, bd=0)
-        self.icon.pack(pady=(9, 3))
+        self.icon.pack(pady=(S(9), S(3)))
         self.text = tk.Label(self, text=text, font=(App.FONT, 8), bd=0)
-        self.text.pack(pady=(0, 8))
+        self.text.pack(pady=(0, S(8)))
         for w in (self, self.icon, self.text):
             w.bind("<Button-1>", lambda _e: self.command() if self.enabled else None)
             w.bind("<Enter>", lambda _e: self.set_hot(True))
@@ -8345,7 +9299,7 @@ class ActionCell(tk.Frame):
     def draw(self):
         bg = ModernDropdown.HOVER if self.hot and self.enabled else ModernDropdown.BG
         color = ModernDropdown.ACCENT if self.enabled else ModernDropdown.SUB
-        px = round(18 * max(1.0, self.winfo_fpixels("1i") / 96))
+        px = round(18 * icon_scale(self))
         photo = book_icon(color, px) if self.kind == "book" else glyph_icon(self.kind, color, px)
         self.configure(bg=bg)
         self.icon.configure(bg=bg, image=photo or "")
@@ -8386,7 +9340,7 @@ class ModernDropdown(tk.Frame):
     # ----- pieces -----
     def make_badge(self, parent, spec, bg):
         letter, color, fg = spec
-        c = tk.Canvas(parent, width=22, height=22, bg=bg, highlightthickness=0, bd=0)
+        c = ScaledCanvas(parent, width=22, height=22, bg=bg, highlightthickness=0, bd=0)
         c.create_oval(1, 1, 21, 21, fill=color, outline="")
         c.create_text(11, 11, text=letter, fill=fg, font=(App.FONT, 9, "bold"))
         return c
@@ -8399,22 +9353,22 @@ class ModernDropdown(tk.Frame):
         parts = []
         sym = tk.Label(row, text=trailing, font=(App.FONT, 9), bg=bg,
                        fg=self.ACCENT if trailing == "\u2713" else self.SUB)
-        sym.pack(side="right", padx=(0, 14))
+        sym.pack(side="right", padx=(0, S(14)))
         parts.append(sym)
         row.by_label = None
         tags = (tag_text,) if isinstance(tag_text, str) else tuple(tag_text or ())
         kind_tags = [t for t in tags if t in self.KIND_TAGS]
         status_tags = [t for t in tags if t not in self.KIND_TAGS]
         for one in kind_tags:                                   # the file type comes first ...
-            parts.append(self.make_tag(row, one, bg, padx=(12, 0)))
+            parts.append(self.make_tag(row, one, bg, padx=(S(12), 0)))
         name = tk.Label(row, text=label, font=(App.FONT, 10), fg=self.TEXT, bg=bg)
-        name.pack(side="left", padx=(10 if kind_tags else 14, 0), pady=11)
+        name.pack(side="left", padx=(10 if kind_tags else 14, 0), pady=S(11))
         parts.append(name)                                      # ... then the name
         if author:                                              # ... who made it
             if len(author) > 18:
                 author = author[:17].rstrip() + "\u2026"
             by = tk.Label(row, text=author if is_builtin(key) else f"by {author}", font=(App.FONT, 8), fg=self.SUB, bg=bg)
-            by.pack(side="left", padx=(8, 0))
+            by.pack(side="left", padx=(S(8), 0))
             parts.append(by)
             row.by_label, row.name_label = by, name
         for one in status_tags:
@@ -8425,19 +9379,19 @@ class ModernDropdown(tk.Frame):
         """One small tag after the name: '.ymir' (purple) / '.rec' (red), or WIP / Beta / Once."""
         if text in self.KIND_TAGS:
             fill, fg, label = self.KIND_TAGS[text]
-            scale = max(1.0, parent.winfo_fpixels("1i") / 96)
+            scale = icon_scale(parent)
             photo = tag_image(text, round(22 * scale))            # tag_rec.png / tag_ymir.png
             if photo is not None:
                 tag = tk.Label(parent, image=photo, bg=bg, bd=0)
                 tag.photo = photo
                 tag.pack(side="left", padx=padx)
                 return tag                                        # not keep_bg: follows the row's hover
-            tag = tk.Label(parent, text=label, font=(App.FONT, 8, "bold"), fg=fg, bg=fill, padx=7, pady=1)
+            tag = tk.Label(parent, text=label, font=(App.FONT, 8, "bold"), fg=fg, bg=fill, padx=S(7), pady=S(1))
         else:
             beta = text == "Beta"
             tag = tk.Label(parent, text=text, font=(App.FONT, 7, "bold"),
                            fg=self.BETA_FG if beta else self.WIP_FG,
-                           bg=self.BETA_BG if beta else self.WIP_BG, padx=6, pady=1)
+                           bg=self.BETA_BG if beta else self.WIP_BG, padx=S(6), pady=S(1))
         tag.keep_bg = True
         tag.pack(side="left", padx=padx)
         return tag
@@ -8474,7 +9428,7 @@ class ModernDropdown(tk.Frame):
             fits = self._full_width <= self.winfo_width() - 2      # 2 = the border
             shown = bool(by.winfo_manager())
             if fits and not shown:
-                by.pack(side="left", padx=(8, 0), after=self.row.name_label)
+                by.pack(side="left", padx=(S(8), 0), after=self.row.name_label)
             elif shown and not fits:
                 by.pack_forget()
         except tk.TclError:
@@ -8516,7 +9470,7 @@ class ModernDropdown(tk.Frame):
         pop.attributes("-alpha", 0.0)
         pop.configure(bg=self.EDGE)
         inner = tk.Frame(pop, bg=self.BG)
-        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        inner.pack(fill="both", expand=True, padx=S(1), pady=S(1))
         rows = []
         small = self.row.by_label is not None and not self.row.by_label.winfo_manager()
         for key in self.order:
@@ -8575,7 +9529,7 @@ class ModernDropdown(tk.Frame):
             self.on_change(key)
 
 
-class ThemeCard(tk.Canvas):
+class ThemeCard(ScaledCanvas):
     """Clickable preview of one theme: a tiny mock of the window in that theme's look."""
     W, H = 170, 96
 
@@ -8661,8 +9615,8 @@ class SettingsWindow(tk.Toplevel):
         except (tk.TclError, OSError):
             pass
         self.resizable(True, True)
-        self.minsize(420, 380)
-        self.wrap_w = 353                    # wraplength of the notes / hints (follows the width)
+        self.minsize(S(420), S(380))
+        self.wrap_w = S(353)                   # wraplength of the notes / hints (follows the width)
         self.transient(app.root)             # owned by the main window = always drawn above it
         self.attributes("-topmost", True)    # settings always stays above everything
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -8670,8 +9624,8 @@ class SettingsWindow(tk.Toplevel):
         self.build_ui("family")
         self.update_idletasks()
         x, y = app.root.winfo_x() + 40, app.root.winfo_y() + 40
-        h = min(self.winfo_reqheight(), max(380, self.winfo_screenheight() - 120))
-        self.geometry(f"460x{h}+{x}+{max(0, min(y, self.winfo_screenheight() - h - 60))}")
+        h = min(self.winfo_reqheight(), max(S(380), self.winfo_screenheight() - S(120)))
+        self.geometry(f"{S(460)}x{h}+{x}+{max(0, min(y, self.winfo_screenheight() - h - 60))}")
         remember_window(self, "settings")       # the pages scroll, so the height is kept too
         style_title_bar(self, App.BG)
         reveal_window(self)
@@ -8691,11 +9645,11 @@ class SettingsWindow(tk.Toplevel):
         self.build_tab_bar()
         # footer first, so it always stays visible when the window is made small
         foot = tk.Frame(self, bg=App.BG)
-        foot.pack(side="bottom", fill="x", padx=22, pady=(4, 14))
+        foot.pack(side="bottom", fill="x", padx=S(22), pady=(S(4), S(14)))
         # the pages sit in a scrollable area: the window can be resized, a scrollbar shows when
         # the content no longer fits
         body = tk.Frame(self, bg=App.BG)
-        body.pack(side="top", fill="both", expand=True, padx=(18, 4))
+        body.pack(side="top", fill="both", expand=True, padx=(S(18), S(4)))
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
         self.canvas = tk.Canvas(body, bg=App.BG, highlightthickness=0, bd=0)
@@ -8733,14 +9687,14 @@ class SettingsWindow(tk.Toplevel):
 
         # footer: the status line on the left, Changelog + GitHub on the right
         self.status = tk.Label(foot, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
-                               anchor="w", wraplength=170, justify="left")
+                               anchor="w", wraplength=S(170), justify="left")
         self.status.pack(side="left", fill="x", expand=True)
         links = tk.Frame(foot, bg=App.BG)
         links.pack(side="right")
-        px = max(14, round(16 * max(1.0, self.winfo_fpixels("1i") / 96)))
+        px = max(14, round(16 * icon_scale(self)))
         pat = tk.Label(links, text="\u2665 Patreon", font=(App.FONT, 9, "bold"), fg="#ff7a66",
                        bg=App.BG, cursor="hand2")
-        pat.pack(side="left", padx=(0, 16))
+        pat.pack(side="left", padx=(0, S(16)))
         pat.bind("<Button-1>", lambda _e: webbrowser.open(PATREON_URL))
         pat.bind("<Enter>", lambda _e: pat.configure(fg="#ffb3a6"))
         pat.bind("<Leave>", lambda _e: pat.configure(fg="#ff7a66"))
@@ -8755,7 +9709,7 @@ class SettingsWindow(tk.Toplevel):
                           bg=App.BG, cursor="hand2")
             dc.bind("<Enter>", lambda _e: dc.configure(fg=App.TEXT))
             dc.bind("<Leave>", lambda _e: dc.configure(fg=App.SUB))
-        dc.pack(side="left", padx=(0, 16))
+        dc.pack(side="left", padx=(0, S(16)))
         dc.bind("<Button-1>", lambda _e: webbrowser.open(DISCORD_URL))
         chg = tk.Label(links, text="\u2630  Changelog", font=(App.FONT, 9), fg=App.SUB,
                        bg=App.BG, cursor="hand2")
@@ -8774,7 +9728,7 @@ class SettingsWindow(tk.Toplevel):
                           cursor="hand2")
             gh.bind("<Enter>", lambda _e: gh.configure(fg=App.TEXT))
             gh.bind("<Leave>", lambda _e: gh.configure(fg=App.SUB))
-        gh.pack(side="left", padx=(16, 0))
+        gh.pack(side="left", padx=(S(16), 0))
         gh.bind("<Button-1>", lambda _e: webbrowser.open(GITHUB_URL))
         self.show_tab(tab)
 
@@ -8784,7 +9738,7 @@ class SettingsWindow(tk.Toplevel):
             inner = self.canvas.nametowidget(self.canvas.itemcget(self.inner_id, "window"))
             if width is not None:
                 self.canvas.itemconfigure(self.inner_id, width=width)
-                wrap = max(200, width - 34)
+                wrap = max(S(200), width - S(34))
                 if wrap != self.wrap_w:
                     self.wrap_w = wrap
                     self.rewrap(inner)
@@ -8836,9 +9790,9 @@ class SettingsWindow(tk.Toplevel):
         """hot=True: a brighter, bigger title and note (for a card that must not be overlooked)."""
         outer = tk.Frame(parent, bg=App.CARD, highlightbackground=App.BORDER,
                          highlightthickness=App.CARD_BW)
-        outer.pack(fill="x", pady=6)
+        outer.pack(fill="x", pady=S(6))
         inner = tk.Frame(outer, bg=App.CARD)
-        inner.pack(fill="x", padx=16, pady=14)
+        inner.pack(fill="x", padx=S(16), pady=S(14))
         tk.Label(inner, text=title, font=(App.FONT, 12 if hot else 11, "bold"),
                  fg=App.TEXT, bg=App.CARD,
                  anchor="w").pack(fill="x")
@@ -8846,8 +9800,8 @@ class SettingsWindow(tk.Toplevel):
             tk.Label(inner, text=note, font=(App.FONT, 9), fg=App.TEXT if hot else App.SUB,
                      bg=App.CARD,
                      anchor="w", justify="left",
-                     wraplength=self.wrap_w).pack(fill="x", pady=(2, 0))
-        tk.Frame(inner, height=8, bg=App.CARD).pack()
+                     wraplength=self.wrap_w).pack(fill="x", pady=(S(2), 0))
+        tk.Frame(inner, height=S(8), bg=App.CARD).pack()
         return inner
 
     def check(self, parent, text, var, command):
@@ -8859,12 +9813,12 @@ class SettingsWindow(tk.Toplevel):
                      disabledbackground=App.DIS_FILL, disabledforeground=App.DIS_TEXT,
                      highlightthickness=1, highlightbackground=App.BORDER,
                      highlightcolor=App.ACCENT)
-        e.pack(fill="x", ipady=5)
+        e.pack(fill="x", ipady=S(5))
         return e
 
     def flat_button(self, parent, text, command):
         b = tk.Label(parent, text=text, font=(App.FONT, 9, "bold"), fg=App.ACCENT_TEXT,
-                     bg=App.ACCENT_BG, padx=14, pady=6, cursor="hand2",
+                     bg=App.ACCENT_BG, padx=S(14), pady=S(6), cursor="hand2",
                      highlightthickness=1, highlightbackground=App.ACCENT_BG,
                      highlightcolor=App.ACCENT_BG)
         b.bind("<ButtonPress-1>", lambda _e: b.configure(bg=App.ACCENT_LINE))
@@ -8879,13 +9833,13 @@ class SettingsWindow(tk.Toplevel):
     def hint(self, parent, text="", color=None):
         lbl = tk.Label(parent, text=text, font=(App.FONT, 8), fg=color or App.SUB,
                        bg=App.CARD, anchor="w", justify="left", wraplength=self.wrap_w)
-        lbl.pack(fill="x", pady=(4, 0))
+        lbl.pack(fill="x", pady=(S(4), 0))
         return lbl
 
     # ----- tabs -----
     def build_tab_bar(self):
         bar = tk.Frame(self, bg=App.BG)
-        bar.pack(fill="x", padx=22, pady=(16, 10))
+        bar.pack(fill="x", padx=S(22), pady=(S(16), S(10)))
         for i, (key, text) in enumerate(self.TABS):
             bar.columnconfigure(i, weight=1, uniform="tabs")    # equal widths, fill the window
             cell = tk.Frame(bar, bg=App.BG, cursor="hand2")
@@ -8893,8 +9847,8 @@ class SettingsWindow(tk.Toplevel):
             lbl = tk.Label(cell, text=text, font=(App.FONT, 11, "bold"), fg=App.SUB,
                            bg=App.BG, cursor="hand2")
             lbl.pack(fill="x")
-            line = tk.Frame(cell, height=3, bg=App.BG)
-            line.pack(fill="x", pady=(5, 0))
+            line = tk.Frame(cell, height=S(3), bg=App.BG)
+            line.pack(fill="x", pady=(S(5), 0))
             for w in (cell, lbl):
                 w.bind("<Button-1>", lambda _e, k=key: self.show_tab(k))
             self.tab_widgets[key] = (lbl, line)
@@ -8961,7 +9915,7 @@ class SettingsWindow(tk.Toplevel):
             self.key_row(c, bind_id, label)
         reset = tk.Label(c, text="Reset all keybinds to default", font=(App.FONT, 9),
                          fg=App.SUB, bg=App.CARD, cursor="hand2")
-        reset.pack(anchor="e", pady=(8, 0))
+        reset.pack(anchor="e", pady=(S(8), 0))
         reset.bind("<Button-1>", lambda _e: self.reset_keybinds())
         reset.bind("<Enter>", lambda _e: reset.configure(fg=App.TEXT))
         reset.bind("<Leave>", lambda _e: reset.configure(fg=App.SUB))
@@ -9001,7 +9955,7 @@ class SettingsWindow(tk.Toplevel):
 
     def key_row(self, parent, bind_id, label):
         row = tk.Frame(parent, bg=App.CARD)
-        row.pack(fill="x", pady=4)
+        row.pack(fill="x", pady=S(4))
         tk.Label(row, text=label, font=(App.FONT, 10), fg=App.TEXT,
                  bg=App.CARD).pack(side="left")
         btn = KeyButton(row, settings["keybinds"][bind_id],
@@ -9077,20 +10031,23 @@ class SettingsWindow(tk.Toplevel):
     def build_discord(self, page):
         wh = settings["webhook"]
         self.v_url = tk.StringVar(value=wh["url"])
+        self.v_enabled = tk.BooleanVar(value=wh["enabled"])
         self.v_mention = tk.BooleanVar(value=wh["mention"])
         self.v_uid = tk.StringVar(value=wh["user_id"])
         self.v_hourly = tk.BooleanVar(value=wh["hourly_graph"])
         self.v_hours = tk.StringVar(value=str(wh["graph_hours"]))
+        self.v_on_clock = tk.BooleanVar(value=wh["graph_on_clock"])
         self.v_mission = tk.BooleanVar(value=wh["notify_run"])
         self.v_error = tk.BooleanVar(value=wh["notify_error"])
         self.v_bot = tk.BooleanVar(value=wh["use_bot"])
         self.v_token = tk.StringVar(value=wh["bot_token"])
         self.v_channel = tk.StringVar(value=wh["channel_id"])
+        self.v_graph_channel = tk.StringVar(value=wh["graph_channel_id"])
         self.v_show_token = tk.BooleanVar(value=False)
 
         def label(parent, text):
             row = tk.Frame(parent, bg=App.CARD)
-            row.pack(fill="x", pady=(10, 4))
+            row.pack(fill="x", pady=(S(10), S(4)))
             tk.Label(row, text=text, font=(App.FONT, 9), fg=App.TEXT, bg=App.CARD).pack(side="left")
             return row
 
@@ -9117,25 +10074,26 @@ class SettingsWindow(tk.Toplevel):
         def option(parent, text, sub, var):
             self.check(parent, text, var, self.on_toggle)
             tk.Label(parent, text=sub, font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, anchor="w",
-                     justify="left", wraplength=self.wrap_w).pack(fill="x", pady=(0, 6))
+                     justify="left", wraplength=self.wrap_w).pack(fill="x", pady=(0, S(6)))
 
         # how to connect: one choice of two
         c = self.card(page, "CONNECTION")
-        seg = tk.Frame(c, bg=App.BORDER, padx=1, pady=1)
-        seg.pack(fill="x", pady=(8, 0))
+        seg = tk.Frame(c, bg=App.BORDER, padx=S(1), pady=S(1))
+        seg.pack(fill="x", pady=(S(8), 0))
         self.bot_seg = {}
         for i, (value, text) in enumerate(((False, "Webhook"), (True, "Bot"))):
-            tab = tk.Label(seg, font=(App.FONT, 9, "bold"), text=text, pady=6, cursor="hand2")
+            tab = tk.Label(seg, font=(App.FONT, 9, "bold"), text=text, pady=S(6), cursor="hand2")
             seg.columnconfigure(i, weight=1, uniform="connection")
             tab.grid(row=0, column=i, sticky="ew")
             tab.bind("<Button-1>", lambda _e, v=value: self.v_bot.get() != v and (
                 self.v_bot.set(v), self.on_bot_toggle()))
             self.bot_seg[value] = tab
+        self.check(c, "Discord on", self.v_enabled, self.on_toggle)
         self.bot_note = self.hint(c, "")
         # the guide: a full-width accent button, so a first-time user sees it
-        self.book_img = book_icon("#ffffff", max(16, round(18 * max(1.0, self.winfo_fpixels("1i") / 96))))
+        self.book_img = book_icon("#ffffff", max(16, round(18 * icon_scale(self))))
         guide = tk.Label(c, text="  New here? Open the setup guide", font=(App.FONT, 10, "bold"),
-                         fg="#ffffff", bg=App.ACCENT_LINE, pady=10, cursor="hand2")
+                         fg="#ffffff", bg=App.ACCENT_LINE, pady=S(10), cursor="hand2")
         if self.book_img is not None:
             guide.configure(image=self.book_img, compound="left")
         # a pale accent (Mono) needs dark text and a dark icon
@@ -9145,7 +10103,7 @@ class SettingsWindow(tk.Toplevel):
             if self.book_img is not None:
                 self.book_img = book_icon(App.BG, self.book_img.width())
                 guide.configure(image=self.book_img)
-        guide.pack(fill="x", pady=(10, 0))
+        guide.pack(fill="x", pady=(S(10), 0))
         guide.bind("<Button-1>", lambda _e: self.open_guide_window("Discord"))
         guide.bind("<Enter>", lambda _e: guide.configure(bg=App.ACCENT))
         guide.bind("<Leave>", lambda _e: guide.configure(bg=App.ACCENT_LINE))
@@ -9157,7 +10115,7 @@ class SettingsWindow(tk.Toplevel):
         self.url_entry = self.entry(c, self.v_url, show="\u2022")
         self.hint_url = self.hint(c, "", "#f87171")
         self.hint(c, "Leave it empty to keep Discord off.")
-        self.flat_button(c, "Send test message", self.test_webhook).pack(fill="x", pady=(10, 0))
+        self.flat_button(c, "Send test message", self.test_webhook).pack(fill="x", pady=(S(10), 0))
 
         c = self.card(page, "BOT")
         self.bot_outer = c.master
@@ -9165,10 +10123,13 @@ class SettingsWindow(tk.Toplevel):
         self.token_entry = self.entry(c, self.v_token, show="\u2022")
         label(c, "Channel ID")
         self.entry(c, self.v_channel)
+        label(c, "Graph channel ID  (optional)")
+        self.entry(c, self.v_graph_channel)
+        self.hint(c, "Stats graphs are posted only there. Empty = use the channel above.")
         label(c, "Your user ID  (only you can use the commands)")
         self.entry(c, self.v_uid)
         self.hint_bot = self.hint(c, "", "#f87171")
-        self.flat_button(c, "Send test message", self.test_webhook).pack(fill="x", pady=(6, 0))
+        self.flat_button(c, "Send test message", self.test_webhook).pack(fill="x", pady=(S(6), 0))
         self.hint(c, "Commands:  " + BOT_COMMANDS_TEXT)
         steps = tk.Label(c, font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, anchor="w",
                          justify="left", wraplength=self.wrap_w, text=(
@@ -9183,11 +10144,11 @@ class SettingsWindow(tk.Toplevel):
                 steps.pack_forget()
                 more.configure(text="How to set up a bot  \u25be")
             else:
-                steps.pack(fill="x", pady=(6, 0))
+                steps.pack(fill="x", pady=(S(6), 0))
                 more.configure(text="How to set up a bot  \u25b4")
 
         more = link(c, "How to set up a bot  \u25be", flip_steps)
-        more.pack(anchor="w", pady=(8, 0))
+        more.pack(anchor="w", pady=(S(8), 0))
 
         c = self.card(page, "NOTIFICATIONS")
         self.msgs_outer = c.master
@@ -9202,11 +10163,13 @@ class SettingsWindow(tk.Toplevel):
         c = self.card(page, "STATS GRAPH")
         option(c, "Send on a schedule", "Sent while the macro is running. It never pings you.",
                self.v_hourly)
-        self.hours_row = tk.Frame(c, bg=App.CARD)        # only shown while the schedule is on
+        self.sched_box = tk.Frame(c, bg=App.CARD)        # only shown while the schedule is on
+        self.hours_row = tk.Frame(self.sched_box, bg=App.CARD)
+        self.hours_row.pack(fill="x", pady=(0, S(8)))
         tk.Label(self.hours_row, text="Send every", font=(App.FONT, 10), fg=App.TEXT,
                  bg=App.CARD).pack(side="left")
         tk.Label(self.hours_row, text="hour(s)", font=(App.FONT, 9), fg=App.SUB,
-                 bg=App.CARD).pack(side="right", padx=(8, 0))
+                 bg=App.CARD).pack(side="right", padx=(S(8), 0))
         self.hours_spin = tk.Spinbox(self.hours_row, from_=1, to=MAX_GRAPH_HOURS, width=4,
                                      textvariable=self.v_hours, command=self.save_soon,
                                      font=(App.FONT, 10), justify="center", bg=App.LOGBG,
@@ -9214,11 +10177,15 @@ class SettingsWindow(tk.Toplevel):
                                      buttonbackground=App.FIELD, relief="flat",
                                      highlightthickness=1, highlightbackground=App.BORDER,
                                      highlightcolor=App.ACCENT)
-        self.hours_spin.pack(side="right", ipady=3)
+        self.hours_spin.pack(side="right", ipady=S(3))
+        option(self.sched_box, "On the clock",
+               "On: send at full hours (14:00, 15:00). Off: count from when the macro starts.",
+               self.v_on_clock)
         self.test_graph_btn = self.flat_button(c, "Send test graph", self.test_graph)
-        self.test_graph_btn.pack(fill="x", pady=(4, 0))
+        self.test_graph_btn.pack(fill="x", pady=(S(4), 0))
 
-        for var in (self.v_url, self.v_uid, self.v_hours, self.v_token, self.v_channel):
+        for var in (self.v_url, self.v_uid, self.v_hours, self.v_token, self.v_channel,
+                    self.v_graph_channel):
             var.trace_add("write", lambda *_: self.save_soon())
         self.update_dependents()
         self.show_bot_cards(redraw=False)
@@ -9234,7 +10201,7 @@ class SettingsWindow(tk.Toplevel):
         on = bool(self.v_bot.get())
         self.wh_outer.pack_forget()
         self.bot_outer.pack_forget()
-        (self.bot_outer if on else self.wh_outer).pack(fill="x", pady=6, before=self.msgs_outer)
+        (self.bot_outer if on else self.wh_outer).pack(fill="x", pady=S(6), before=self.msgs_outer)
         for value, tab in self.bot_seg.items():
             tab.configure(bg=App.ACCENT_BG if value == on else App.CARD,
                           fg=App.ACCENT_TEXT if value == on else App.SUB)
@@ -9254,9 +10221,9 @@ class SettingsWindow(tk.Toplevel):
         else:
             self.uid_box.pack_forget()
         if self.v_hourly.get():
-            self.hours_row.pack(fill="x", pady=(0, 8), before=self.test_graph_btn)
+            self.sched_box.pack(fill="x", before=self.test_graph_btn)
         else:
-            self.hours_row.pack_forget()
+            self.sched_box.pack_forget()
 
     def on_toggle(self):
         self.update_dependents()
@@ -9264,6 +10231,9 @@ class SettingsWindow(tk.Toplevel):
 
     def test_webhook(self):
         self.commit()
+        if not settings["webhook"]["enabled"]:
+            self.say("Turn Discord on first.", error=True)
+            return
         if not webhook_url():
             self.say("Fill in the bot token and the channel ID first." if self.v_bot.get()
                      else "Paste a valid webhook URL first.", error=True)
@@ -9284,6 +10254,9 @@ class SettingsWindow(tk.Toplevel):
 
     def test_graph(self):
         self.commit()
+        if not settings["webhook"]["enabled"]:
+            self.say("Turn Discord on first.", error=True)
+            return
         if not webhook_url():
             self.say("Fill in the bot token and the channel ID first." if self.v_bot.get()
                      else "Paste a valid webhook URL first.", error=True)
@@ -9305,7 +10278,7 @@ class SettingsWindow(tk.Toplevel):
         c = self.card(page, "MACRO", "Choose what runs when you press Start.")
         self.family_dd = ModernDropdown(c, family_items(), settings["family"],
                                         self.on_family_pick, provider=family_items)
-        self.family_dd.pack(fill="x", pady=(8, 8))
+        self.family_dd.pack(fill="x", pady=(S(8), S(8)))
         bar = ActionBar(c)
         bar.pack(fill="x")
         bar.add("book", "Guide", self.open_selected_guide)
@@ -9324,8 +10297,16 @@ class SettingsWindow(tk.Toplevel):
         self.hint(c, "On: while the macro runs, every picture it recognises is outlined on screen in "
                      "real time with its match score (green = accepted, amber = seen but below its "
                      "threshold). Windows and macOS only.")
+        self.reel_box = tk.Frame(c, bg=App.CARD)    # fisch macros only (see show_fisch)
+        tk.Label(self.reel_box, text="Reel screenshots per second", font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
+                 anchor="w").pack(fill="x", pady=(S(10), S(4)))
+        ModernDropdown(self.reel_box, [(str(n), f"{n} per second" if n else "No limit",
+                            (str(n)[0] if n else "\u221e", "#2a3042", "#9aa3b8"), None)
+                           for n in (0, 120, 60, 30)],
+                       str(settings.get("capture_fps", 0)), self.on_capture_fps).pack(fill="x")
+        self.hint(self.reel_box, "Lower uses less CPU, but the bar may follow the fish less accurately.")
 
-        self.fisch_box = tk.Frame(page, bg=page.cget("bg"), height=1)
+        self.fisch_box = tk.Frame(page, bg=page.cget("bg"), height=S(1))
         self.fisch_box.pack(fill="x")
         self.build_fisch()
         self.v_family.trace_add("write", lambda *_a: self.show_fisch())
@@ -9344,7 +10325,7 @@ class SettingsWindow(tk.Toplevel):
 
         def cap(row, text):
             tk.Label(opts, text=text, font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
-                     anchor="w").grid(row=row, column=0, sticky="w", pady=5)
+                     anchor="w").grid(row=row, column=0, sticky="w", pady=S(5))
 
         def box(parent, var):
             return tk.Entry(parent, textvariable=var, width=5, justify="center", font=(App.FONT, 10),
@@ -9357,11 +10338,11 @@ class SettingsWindow(tk.Toplevel):
                             width=7, anchor="w")
 
         cap(0, "How many times")
-        seg = tk.Frame(opts, bg=App.BORDER, padx=1, pady=1)
-        seg.grid(row=0, column=1, sticky="e", pady=5)
+        seg = tk.Frame(opts, bg=App.BORDER, padx=S(1), pady=S(1))
+        seg.grid(row=0, column=1, sticky="e", pady=S(5))
         self.loop_seg = {}
         for kind, label in (("forever", "Forever"), ("times", "Set number")):
-            b = tk.Label(seg, text=label, font=(App.FONT, 9, "bold"), padx=12, pady=4, cursor="hand2")
+            b = tk.Label(seg, text=label, font=(App.FONT, 9, "bold"), padx=S(12), pady=S(4), cursor="hand2")
             b.pack(side="left")
             b.bind("<Button-1>", lambda _e, k=kind: self.set_loop_kind(k))
             self.loop_seg[kind] = b
@@ -9370,21 +10351,21 @@ class SettingsWindow(tk.Toplevel):
         cap(1, "Number of runs")
         self.loop_times_row.append(opts.grid_slaves(row=1, column=0)[0])
         times = tk.Frame(opts, bg=App.CARD)
-        times.grid(row=1, column=1, sticky="e", pady=5)
-        box(times, self.v_loop_times).pack(side="left", ipady=4)
-        unit(times, "times").pack(side="left", padx=(8, 0))
+        times.grid(row=1, column=1, sticky="e", pady=S(5))
+        box(times, self.v_loop_times).pack(side="left", ipady=S(4))
+        unit(times, "times").pack(side="left", padx=(S(8), 0))
         self.loop_times_row.append(times)
 
         cap(2, "Wait between runs")
         delay = tk.Frame(opts, bg=App.CARD)
-        delay.grid(row=2, column=1, sticky="e", pady=5)
-        box(delay, self.v_loop_delay).pack(side="left", ipady=4)
-        unit(delay, "seconds").pack(side="left", padx=(8, 0))
+        delay.grid(row=2, column=1, sticky="e", pady=S(5))
+        box(delay, self.v_loop_delay).pack(side="left", ipady=S(4))
+        unit(delay, "seconds").pack(side="left", padx=(S(8), 0))
 
         # what will happen, in one sentence
         self.loop_sum = tk.Label(r, font=(App.FONT, 9), fg=App.TEXT, bg=App.LOGBG, anchor="w",
-                                 justify="left", padx=10, pady=7, wraplength=self.wrap_w - 20)
-        self.loop_sum.pack(side="bottom", fill="x", pady=(8, 0))
+                                 justify="left", padx=S(10), pady=S(7), wraplength=self.wrap_w - S(20))
+        self.loop_sum.pack(side="bottom", fill="x", pady=(S(8), 0))
         for v in (self.v_loop_times, self.v_loop_delay):
             v.trace_add("write", lambda *_: self.save_soon())
         self.paint_loop()
@@ -9411,8 +10392,7 @@ class SettingsWindow(tk.Toplevel):
 
     def update_edit_btn(self):
         """The pencil edits the picked macro: greyed out for recordings / when nothing is picked."""
-        self.edit_macro_btn.set_enabled(is_custom(self.v_family.get())
-                                       and not is_builtin(self.v_family.get()))
+        self.edit_macro_btn.set_enabled(is_custom(self.v_family.get()))
 
     def open_macro_editor(self, key=None):
         win = getattr(self, "macro_win", None)
@@ -9503,22 +10483,29 @@ class SettingsWindow(tk.Toplevel):
         c = self.card(self.fisch_inner, "FISCH")
         cfg = fisch_settings()
         grid = tk.Frame(c, bg=App.CARD)
-        grid.pack(fill="x", pady=(8, 8))
+        grid.pack(fill="x", pady=(S(8), S(8)))
         look = dict(font=(App.FONT, 10), fg=App.TEXT, bg=App.LOGBG, relief="flat",
                     highlightthickness=1, highlightbackground=App.BORDER)
         self.fisch_vars = {}
-        rows = (("rodtype", "Rod type"), ("nav", "Shake mode"), ("shake_ms", "Shake every (ms)"), ("cast", "Cast hold (s)"),
+        rows = (("rodtype", "Rod type"), ("music", "Do music minigame"), ("detect", "Notes / SHAKE detection"), ("nav", "Shake mode"), ("shake_ms", "Shake every (ms)"), ("cast", "Cast hold (s)"),
                 ("wait", "Give up on a bite after (s)"), ("rod", "Rod slot key (to unstick)"),
                 ("setup", "Auto setup at start"))
+        self.music_row = []
         for i, (key, label) in enumerate(rows):
-            tk.Label(grid, text=label, font=(App.FONT, 9), fg=App.TEXT, bg=App.CARD).grid(
-                row=i, column=0, sticky="w", pady=3, padx=(0, 12))
+            title = tk.Label(grid, text=label, font=(App.FONT, 9), fg=App.TEXT, bg=App.CARD)
+            title.grid(row=i, column=0, sticky="w", pady=S(3), padx=(0, S(12)))
             value = cfg[key]
             var = self.fisch_vars[key] = tk.StringVar(
                 value=value if isinstance(value, str) else f"{value:g}")
             if key == "nav":
                 field = Picker(grid, var, [("Navigation", "taps Enter for you", None),
                                            ("Off", "you shake yourself", None)])
+            elif key == "music":
+                field = Picker(grid, var, [("Off", "just catch the fish", None),
+                                           ("On", "catch some falling notes", None)])
+            elif key == "detect":
+                field = Picker(grid, var, [("Standard", "colour, reads SHAKE", None),
+                                           ("Pictures", "match your pictures", None)])
             elif key == "setup":
                 field = Picker(grid, var, [("On", "graphics, zoom, look down", None),
                                            ("Off", "leave the camera alone", None)])
@@ -9526,26 +10513,33 @@ class SettingsWindow(tk.Toplevel):
                 field = Picker(grid, var, [("Normal", "most rods", None),
                                            ("Dreambreaker", "controls flip mid-reel", None),
                                            ("Requiem", "slower clicks", None),
-                                           ("Darkheart", "screen goes black", None)])
+                                           ("Darkheart", "screen goes black", None),
+                                           (ARIA, "glowing pastel bar", None)])
             else:
                 field = tk.Entry(grid, textvariable=var, width=14, insertbackground=App.TEXT, **look)
-            field.grid(row=i, column=1, sticky="w", pady=3)
+            field.grid(row=i, column=1, sticky="w", pady=S(3))
             var.trace_add("write", lambda *_a: self.save_fisch())
+            if key == "music":
+                self.music_row = [title, field]
         self.fisch_region = tk.Label(c, font=(App.FONT, 9), fg=App.SUB, bg=App.CARD, anchor="w")
-        self.fisch_region.pack(fill="x", pady=(0, 6))
+        self.fisch_region.pack(fill="x", pady=(0, S(6)))
         bar = ActionBar(c)
         bar.pack(fill="x")
+        bar.add("plus", "Auto detect", self.auto_region)
         bar.add("edit", "Select region", self.pick_region)
         bar.add("folder", "Reset", lambda: self.save_fisch(region=None))
         self.hint(c, "Navigation shakes with Enter: press \\ in Roblox once to turn UI navigation on. "
-                     "For the region, start a reel and drag a box tightly around the whole bar.")
+                     "Region: leave it on automatic, or press Auto detect and start a reel within 20 seconds. "
+                     "Select region lets you draw it yourself.")
         self.save_fisch()
 
     def show_fisch(self):
         key = self.v_family.get()
         if is_custom(key) and custom_macro_is_fisch(key):
+            self.reel_box.pack(fill="x")
             self.fisch_inner.pack(fill="x")
         else:
+            self.reel_box.pack_forget()
             self.fisch_inner.pack_forget()
             self.fisch_box.configure(height=1)
 
@@ -9553,7 +10547,7 @@ class SettingsWindow(tk.Toplevel):
         cfg = fisch_settings()
         for key, var in self.fisch_vars.items():
             text = var.get().strip()
-            if key in ("nav", "rod", "setup", "rodtype"):
+            if key in ("nav", "rod", "setup", "rodtype", "music", "detect"):
                 cfg[key] = text
                 continue
             try:
@@ -9561,12 +10555,50 @@ class SettingsWindow(tk.Toplevel):
             except ValueError:
                 pass                        # half typed: keep the last good number
         cfg.update(change)
+        for widget in self.music_row:       # only Pinion's Aria has this one
+            widget.grid() if cfg["rodtype"] == ARIA else widget.grid_remove()
         self.fisch_region.configure(
-            text="Reel region: {}".format("selected" if cfg["region"] else "from the script"))
+            text="Reel region: {}".format("selected" if cfg["region"] else "automatic"))
         if cfg != settings.get("fisch"):
             settings["fisch"] = cfg
             save_stats()
             self.app.update_outline()
+
+    def auto_region(self):
+        """Hide the window and watch the screen for up to 20 s until a reel bar shows up."""
+        left, top, width, height = macro_monitor_rect(self)
+        area = {"left": left, "top": top, "width": width, "height": height}
+        look = _parse_reel([])          # the default colours: (.., .., .., fish, bars, tol, ..)
+        fish, bars, tol = look[3], look[4], look[5]
+        end, previous = time.time() + 20.0, [None]
+        sct = mss.mss()
+        self.app.clear_outline()
+        self.withdraw()
+
+        def finish(region):
+            sct.close()
+            self.deiconify()
+            if region:
+                self.save_fisch(region=region)
+                self.say("Reel bar found", good=True)
+            else:
+                self.say("No reel bar seen. Start a reel, then try again.")
+            self.app.update_outline()
+
+        def look_once():
+            try:
+                region = find_reel_bar(np.array(sct.grab(area))[:, :, :3], fish, bars, tol)
+            except Exception as e:  # noqa: BLE001
+                log(f"Auto detect failed: {e}")
+                return finish(None)
+            if region and previous[0] and abs(region[1] - previous[0][1]) <= 1.0:
+                return finish(region)
+            previous[0] = region
+            if time.time() > end:
+                return finish(None)
+            self.after(200, look_once)
+
+        self.after(300, look_once)
 
     def pick_region(self, key="region", what="reel bar"):
         """Drag a box over the reel bar; stored in percent of the macro's monitor."""
@@ -9632,12 +10664,12 @@ class SettingsWindow(tk.Toplevel):
                     self.credit_link(c, line)
                 elif line.startswith("- "):
                     row = tk.Frame(c, bg=App.CARD)
-                    row.pack(fill="x", pady=(4, 0))
+                    row.pack(fill="x", pady=(S(4), 0))
                     tk.Label(row, text="\u2022", font=(App.FONT, 9), fg=App.SUB,
                              bg=App.CARD).pack(side="left", anchor="n")
                     tk.Label(row, text=line[2:], font=(App.FONT, 9), fg=App.TEXT, bg=App.CARD,
-                             anchor="w", justify="left", wraplength=self.wrap_w - 18
-                             ).pack(side="left", fill="x", padx=(6, 0))
+                             anchor="w", justify="left", wraplength=self.wrap_w - S(18)
+                             ).pack(side="left", fill="x", padx=(S(6), 0))
                 else:
                     self.hint(c, line)
 
@@ -9652,7 +10684,7 @@ class SettingsWindow(tk.Toplevel):
             text = text[4:]
         link = tk.Label(parent, text=text, font=plain, fg=blue, bg=App.CARD, cursor="hand2",
                         anchor="w", justify="left", wraplength=self.wrap_w)
-        link.pack(anchor="w", pady=(6, 0))
+        link.pack(anchor="w", pady=(S(6), 0))
         link.bind("<Enter>", lambda _e: link.configure(font=under, fg=hover))
         link.bind("<Leave>", lambda _e: link.configure(font=plain, fg=blue))
         link.bind("<Button-1>", lambda _e: webbrowser.open(url))
@@ -9669,13 +10701,13 @@ class SettingsWindow(tk.Toplevel):
         for i, name in enumerate(names):
             card = ThemeCard(grid, name, name == settings["theme"], self.on_theme_pick,
                              App.CARD)
-            card.grid(row=i // 2, column=i % 2, padx=4, pady=4)
+            card.grid(row=i // 2, column=i % 2, padx=S(4), pady=S(4))
             cards.append(card)
 
         # five themes + a "More" tile; open already if the picked theme is one of the hidden ones
         if not hasattr(self, "themes_open"):
             self.themes_open = settings["theme"] not in names[:5]
-        tile = tk.Canvas(grid, width=ThemeCard.W, height=ThemeCard.H, bg=App.CARD,
+        tile = ScaledCanvas(grid, width=ThemeCard.W, height=ThemeCard.H, bg=App.CARD,
                          highlightthickness=0, bd=0, cursor="hand2")
 
         def draw_tile(hover=False):
@@ -9688,7 +10720,7 @@ class SettingsWindow(tk.Toplevel):
                              text=f"{len(names) - 5} more  \u25be", font=(App.FONT, 8))
 
         fewer = tk.Label(c, text="Show fewer  \u25b4", font=(App.FONT, 9, "bold"), fg=App.SUB,
-                         bg=App.CARD, pady=6, cursor="hand2")
+                         bg=App.CARD, pady=S(6), cursor="hand2")
 
         def show(opened):
             self.themes_open = opened
@@ -9696,9 +10728,9 @@ class SettingsWindow(tk.Toplevel):
                 extra.grid() if opened else extra.grid_remove()
             if opened:
                 tile.grid_remove()
-                fewer.pack(fill="x", pady=(4, 0))
+                fewer.pack(fill="x", pady=(S(4), 0))
             else:
-                tile.grid(row=2, column=1, padx=4, pady=4)
+                tile.grid(row=2, column=1, padx=S(4), pady=S(4))
                 fewer.pack_forget()
 
         draw_tile()
@@ -9737,7 +10769,7 @@ class SettingsWindow(tk.Toplevel):
         card = self.card(page, "CUSTOMIZE")
         head = tk.Label(card, font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD, anchor="w",
                         cursor="hand2")
-        head.pack(fill="x", pady=(6, 0))
+        head.pack(fill="x", pady=(S(6), 0))
         c = tk.Frame(card, bg=App.CARD)          # the options, packed only while open
 
         def show(opened):
@@ -9751,18 +10783,18 @@ class SettingsWindow(tk.Toplevel):
         head.bind("<Button-1>", lambda _e: show(not self.advanced_open))
         show(getattr(self, "advanced_open", False))
         tk.Label(c, text="Your choices stay when you switch themes.", font=(App.FONT, 8),
-                 fg=App.SUB, bg=App.CARD, anchor="w").pack(fill="x", pady=(8, 0))
+                 fg=App.SUB, bg=App.CARD, anchor="w").pack(fill="x", pady=(S(8), 0))
 
         def title(text):
             tk.Label(c, text=text, font=(App.FONT, 9), fg=App.TEXT, bg=App.CARD,
-                     anchor="w").pack(fill="x", pady=(10, 4))
+                     anchor="w").pack(fill="x", pady=(S(10), S(4)))
 
         def choices(key, options):
-            row = tk.Frame(c, bg=App.BORDER, padx=1, pady=1)
+            row = tk.Frame(c, bg=App.BORDER, padx=S(1), pady=S(1))
             row.pack(fill="x")
             for i, (value, text) in enumerate(options):
                 on = settings[key] == value
-                b = tk.Label(row, text=text, font=(App.FONT, 9, "bold"), pady=5, cursor="hand2",
+                b = tk.Label(row, text=text, font=(App.FONT, 9, "bold"), pady=S(5), cursor="hand2",
                              bg=App.ACCENT_BG if on else App.CARD,
                              fg=App.ACCENT_TEXT if on else App.SUB)
                 row.columnconfigure(i, weight=1, uniform="choice")
@@ -9777,7 +10809,7 @@ class SettingsWindow(tk.Toplevel):
             b = tk.Label(row, text=text, width=2, font=(App.FONT, 10, "bold"), bg=colour,
                          fg="#ffffff", cursor="hand2", highlightthickness=2,
                          highlightbackground=App.TEXT if selected else App.CARD)
-            b.pack(side="left", padx=(0, 3), ipady=1)
+            b.pack(side="left", padx=(0, S(3)), ipady=S(1))
             b.bind("<Button-1>", lambda _e: command())
 
         current = settings["accent"]
@@ -9818,6 +10850,10 @@ class SettingsWindow(tk.Toplevel):
         if not settings["debug"]:
             with _debug_lock:
                 _debug_hits.clear()
+
+    def on_capture_fps(self, key):
+        settings["capture_fps"] = int(key)
+        save_stats()
 
     def on_mini_pos_pick(self, key):
         if key not in MINI_POS_OPTIONS:
@@ -9864,7 +10900,7 @@ class SettingsWindow(tk.Toplevel):
         for w in self.loop_times_row:
             w.grid() if kind == "times" else w.grid_remove()
         if on:
-            self.loop_opts.pack(fill="x", pady=(4, 0))
+            self.loop_opts.pack(fill="x", pady=(S(4), 0))
         else:
             self.loop_opts.pack_forget()
         self.loop_sum.configure(text=loop_summary().capitalize() + ".")
@@ -9912,9 +10948,11 @@ class SettingsWindow(tk.Toplevel):
             self.save_job = None
         wh = settings["webhook"]
         wh["url"] = self.v_url.get().strip()
+        wh["enabled"] = bool(self.v_enabled.get())
         wh["mention"] = bool(self.v_mention.get())
         wh["user_id"] = self.v_uid.get().strip()
         wh["hourly_graph"] = bool(self.v_hourly.get())
+        wh["graph_on_clock"] = bool(self.v_on_clock.get())
         wh["notify_run"] = bool(self.v_mission.get())
         try:
             hours = int(self.v_hours.get())
@@ -9925,6 +10963,7 @@ class SettingsWindow(tk.Toplevel):
         wh["use_bot"] = bool(self.v_bot.get())
         wh["bot_token"] = self.v_token.get().strip()
         wh["channel_id"] = self.v_channel.get().strip()
+        wh["graph_channel_id"] = self.v_graph_channel.get().strip()
         fam = self.v_family.get()
         settings["family"] = fam if family_valid(fam) else ""
         self.app.refresh_macro_bar()
@@ -9932,7 +10971,7 @@ class SettingsWindow(tk.Toplevel):
         save_stats()
         bot_restart()                       # start / stop the Discord command listener if needed
         # gentle warnings (it still saves what was typed)
-        bad_url = (not wh["use_bot"]) and bool(wh["url"]) and not webhook_url()
+        bad_url = wh["enabled"] and (not wh["use_bot"]) and bool(wh["url"]) and not webhook_url()
         self.hint_url.configure(
             text="That doesn't look like a Discord webhook URL." if bad_url else "")
         bad_uid = wh["mention"] and not wh["user_id"].isdigit()
@@ -9941,8 +10980,12 @@ class SettingsWindow(tk.Toplevel):
                  self.UID_HELP,
             fg="#f87171" if bad_uid else App.SUB)
         bad_bot = wh["use_bot"] and bool(wh["bot_token"] or wh["channel_id"]) and not bot_ready()
+        bad_graph = (wh["use_bot"] and bool(wh["graph_channel_id"])
+                     and not wh["graph_channel_id"].isdigit())
         self.hint_bot.configure(
-            text="Check the bot token and the channel ID (numbers only)." if bad_bot else "")
+            text="Check the bot token and the channel ID (numbers only)." if bad_bot else
+                 "The graph channel ID must be numbers only. Graphs use the main channel for now."
+                 if bad_graph else "")
 
     def say(self, msg, error=False, good=False):
         self.status.configure(text=msg,
@@ -9977,7 +11020,7 @@ def pick_screen_spot(owner, prompt, on_pick):
     pk.configure(bg="black", cursor="fleur")         # "fleur" = the four-arrow move cursor
     pk.geometry(f"{sw}x{sh}{ml:+d}{mt:+d}")
     tk.Label(pk, text=prompt, font=(App.FONT, 16, "bold"), fg="white", bg="black",
-             cursor="fleur").pack(pady=40)
+             cursor="fleur").pack(pady=S(40))
 
     # the coordinates live in their own opaque little window that follows the cursor
     tip = tk.Toplevel(pk)
@@ -9985,7 +11028,7 @@ def pick_screen_spot(owner, prompt, on_pick):
     tip.attributes("-topmost", True)
     tip.configure(bg="#111111")
     lbl = tk.Label(tip, text="", font=("Consolas", 11, "bold"), fg="white", bg="#111111",
-                   padx=8, pady=3)
+                   padx=S(8), pady=S(3))
     lbl.pack()
 
     def follow(x, y):
@@ -10036,6 +11079,9 @@ BLOCK_ALIASES = {"tap": "press", "dtap": "doubletap", "sleep": "wait"}
 
 # cmd -> [(field, caption, kind, width)]    kinds: key btn img num int wait text
 BLOCK_FIELDS = {
+    "runsname": [("msg", "new name", "text", 14)],
+    "errorsname": [("msg", "new name", "text", 14)],
+    "resettime": [],
     "step": [("msg", "step name", "text", 30)],
     "action": [("msg", "title", "text", 26), ("desc", "detail", "text", 30)],
     "loot": [("msg", "item", "text", 22), ("amount", "amount", "int", 6),
@@ -10074,12 +11120,29 @@ BLOCK_FIELDS = {
                      ("json", "", "hidden", 0)],
     "together": [("mode", "the block is done when", "mode", 0)],
     "also": [("secs", "starts after (s)", "num", 7)],
+    "waitgone": [("img", "picture", "img", 24)],
+    "discordgraph": [("msg", "title", "text", 38)],
+    "schedule": [("mode", "timing", "sched", 10), ("hours", "every (hours)", "num", 6)],
     "_comment": [("text", "note", "text", 44)],
     "_raw": [("text", "line", "text", 44)],
 }
 
+SCHEDULE_NOTES = {"interval": "on the hours of the clock", "clock": "every N hours of run time"}
+# (block, field) -> values offered in a dropdown (anything else can still be typed)
+BLOCK_PRESETS = {
+    ("wait", "secs"): ("0.1", "0.5", "1", "1.5", "2", "3", "5", "0.5-1.2"),
+    ("imgclick", "secs"): ("0", "2", "5", "10", "30"),
+    ("listen", "every"): ("0.5", "1", "2", "5"),
+    ("listen", "cooldown"): ("1", "5", "10", "30"),
+    ("repeat", "times"): ("", "2", "5", "10", "100"),
+    ("schedule", "hours"): ("0.5", "1", "2", "3", "6", "12", "24"),
+    ("discordgraph", "msg"): ("Hourly report", "Stats report"),
+}
+
 # what a freshly added block starts with (so it is valid at once)
 BLOCK_NEW = {
+    "runsname": {"msg": "Win"}, "errorsname": {"msg": "Loss"},
+    "waitgone": {}, "discordgraph": {"msg": "Hourly report"}, "schedule": {"mode": "interval", "hours": "1"},
     "mousedown": {"btn": "left"}, "mouseup": {"btn": "left"},
     "reel": {"x": "", "y": "", "w": "", "h": "", "opts": ""},
     "step": {"msg": "Step 1"}, "action": {"msg": "Working", "desc": ""},
@@ -10098,6 +11161,9 @@ BLOCK_NEW = {
 }
 
 BLOCK_LABELS = {
+    "waitgone": "Wait until gone", "discordgraph": "Discord graph", "schedule": "Schedule",
+    "addrun": "Add run count", "adderror": "Add error count", "resettime": "Reset run time",
+    "runsname": "Rename Runs", "errorsname": "Rename Errors",
     "mousedown": "Mouse down", "mouseup": "Mouse up", "reel": "Reel minigame",
     "step": "Step", "action": "Action text", "loot": "Add loot",
     "press": "Press key", "doubletap": "Double-tap key", "hold": "Hold key", "down": "Key down",
@@ -10113,6 +11179,9 @@ BLOCK_LABELS = {
 }
 
 BLOCK_HINTS = {
+    "resettime": "Set the Last run timer back to 0. Total time keeps going.",
+    "runsname": "Change the name shown for the Runs counter.",
+    "errorsname": "Change the name shown for the Errors counter.",
     "mousedown": "Hold a mouse button until Mouse up.",
     "mouseup": "Release a held mouse button.",
     "reel": "Hold and release the mouse so the bar follows the fish. Area is in % of the screen.",
@@ -10131,6 +11200,10 @@ BLOCK_HINTS = {
     "rec": "Play a .rec recording exactly as it was recorded: every mouse move and key press with its timing.",
     "_recimport": "Pick a .rec file, then add it as one REC block or convert it into separate blocks you can edit.",
     "log": "Write a message in the activity log.", "status": "Show a message on the status card.",
+    "waitgone": "Wait until a picture is no longer on the screen.",
+    "discordgraph": "Send the stats graph to Discord.",
+    "schedule": "interval: on the hours of the clock. clock: every N hours of run time.",
+    "addrun": "Add one to Runs.", "adderror": "Add one to Errors.",
     "stop": "Stop the whole macro right here (like pressing the Start / stop hotkey).",
     "initial": "Run the blocks inside once, on the first loop only.",
     "repeat": "Run the blocks inside N times (blank = forever).",
@@ -10145,13 +11218,14 @@ BLOCK_HINTS = {
 }
 BLOCK_KEY_NOTES = {}
 BLOCK_DIR_NOTES = {}
-BLOCK_OPENERS = ("initial", "step", "if", "repeat", "together", "listen")
+BLOCK_OPENERS = ("initial", "step", "if", "repeat", "together", "listen", "schedule")
 BLOCK_COLOR_NAMES = ("blue", "green", "red", "yellow", "orange", "purple", "pink", "teal", "gray")
 
 BLOCK_SIMPLE_OFFABLE = (
     "press", "doubletap", "hold", "down", "up", "spam", "wait", "click", "spamclick", "move",
     "moverel", "action", "loot", "imgclick", "rec", "log", "status", "stop", "discord", "discordshot",
-    "discordembed", "mousedown", "mouseup", "reel")
+    "discordembed", "mousedown", "mouseup", "reel", "waitgone", "discordgraph", "addrun", "adderror",
+    "resettime", "runsname", "errorsname")
 
 
 def _fmt_num(v, digits):
@@ -10213,6 +11287,12 @@ def block_parse_args(cmd, rest):
     elif cmd == "imgclick":
         btn = words.pop().lower() if words and words[-1].lower() in ("left", "right") else "left"
         d.update(img=w(0), secs=w(1), btn=btn)
+    elif cmd == "waitgone":
+        d["img"] = w(0)
+    elif cmd == "discordgraph":
+        d["msg"] = rest.strip()
+    elif cmd == "schedule":
+        d.update(mode=w(0), hours=w(1))
     elif cmd in ("mousedown", "mouseup"):
         d["btn"] = w(0).lower() or "left"
     elif cmd == "reel":
@@ -10228,7 +11308,7 @@ def block_parse_args(cmd, rest):
             d["desc"] = p[1]
         elif cmd == "loot":
             d.update(amount=p[1], img=p[2], kind=p[3].lower() or LOOT_MAIN)
-    elif cmd in ("log", "status"):
+    elif cmd in ("log", "status", "runsname", "errorsname"):
         d["msg"] = rest.strip()
     elif cmd == "repeat":
         d["times"] = w(0)
@@ -10316,10 +11396,16 @@ def block_build_line(cmd, v):
         while len(vals) > 1 and not vals[-1]:
             vals.pop()
         parts += [" | ".join(vals)]
-    elif cmd in ("log", "status"):
+    elif cmd in ("log", "status", "runsname", "errorsname"):
         parts += [g("msg")]
     elif cmd == "repeat":
         parts += [g("times")]
+    elif cmd == "waitgone":
+        parts += [g("img")]
+    elif cmd == "discordgraph":
+        parts += [g("msg")]
+    elif cmd == "schedule":
+        parts += [g("mode"), g("hours")]
     elif cmd == "if":
         parts += [g("cond")]
     elif cmd == "listen":
@@ -10455,7 +11541,20 @@ def block_image_matches(query, items):
 _block_thumbs = {}
 
 
-def block_thumb(filename, w, h):
+def _read_thumb(path, bg):
+    """_read_image for showing: see-through parts take the colour behind it."""
+    try:
+        img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        if img is not None and img.ndim == 3 and img.shape[2] == 4 and img.dtype == np.uint8:
+            back = np.array([int(bg[i:i + 2], 16) for i in (5, 3, 1)], np.float32)
+            a = img[:, :, 3:].astype(np.float32) / 255
+            return (img[:, :, :3] * a + back * (1 - a)).astype(np.uint8)
+    except Exception:  # noqa: BLE001
+        pass
+    return _read_image(path)
+
+
+def block_thumb(filename, w, h, bg=None):
     """A picture as a small tk.PhotoImage (None if there is no such picture). Cached until the
     file changes."""
     if not filename:
@@ -10467,11 +11566,12 @@ def block_thumb(filename, w, h):
         stamp = os.path.getmtime(path)
     except OSError:
         return None
-    key = (filename, w, h)
+    bg = bg or App.CARD
+    key = (filename, w, h, bg)
     hit = _block_thumbs.get(key)
     if hit and hit[0] == stamp and hit[2] == path:
         return hit[1]
-    img = _read_image(path)
+    img = _read_thumb(path, bg)
     if img is None:
         return None
     ih, iw = img.shape[:2]
@@ -10490,6 +11590,9 @@ def block_thumb(filename, w, h):
 def draw_block_icon(cv, name, size, fg):
     """Draw the icon `name` on the canvas `cv` (size x size px) in the colour fg."""
     cv.delete("all")
+    name = {"schedule": "repeat", "waitgone": "wait", "discordgraph": "discord",
+            "addrun": "action", "adderror": "action", "resettime": "wait",
+            "runsname": "action", "errorsname": "action"}.get(name, name)
     s = size / 24.0
     lw = max(1.6, 1.9 * s)
 
@@ -10724,7 +11827,7 @@ def draw_block_icon(cv, name, size, fg):
 
 def block_icon(parent, name, size, fg, bg):
     """A small Canvas with the icon drawn on it."""
-    cv = tk.Canvas(parent, width=size, height=size, bg=bg, highlightthickness=0, bd=0)
+    cv = ScaledCanvas(parent, width=size, height=size, bg=bg, highlightthickness=0, bd=0)
     draw_block_icon(cv, name, size, fg)
     return cv
 
@@ -10773,15 +11876,15 @@ class FieldDropdown(tk.Frame):
             self.field = tk.Entry(self, textvariable=var, width=width, font=(App.FONT, 10),
                                   bg=self.C.BG, fg=App.TEXT, insertbackground=App.TEXT,
                                   relief="flat", highlightthickness=0, bd=0)
-            self.field.pack(side="left", fill="x", expand=True, padx=(8, 0), ipady=5)
+            self.field.pack(side="left", fill="x", expand=True, padx=(S(8), 0), ipady=S(5))
         else:
             self.field = tk.Label(self, textvariable=var, font=(App.FONT, 10), fg=App.TEXT,
-                                  bg=self.C.BG, anchor="w", width=width, padx=8, pady=5,
+                                  bg=self.C.BG, anchor="w", width=width, padx=S(8), pady=S(5),
                                   cursor="hand2")
             self.field.pack(side="left", fill="x", expand=True)
         self.arrow = block_icon(self, "chev_down", 14, App.SUB, self.C.BG)
         self.arrow.configure(cursor="hand2")
-        self.arrow.pack(side="right", padx=(2, 7))
+        self.arrow.pack(side="right", padx=(S(2), S(7)))
         for w in ((self.arrow,) if editable else (self.arrow, self.field, self)):
             w.bind("<Button-1>", lambda _e: self.toggle())
         if editable:
@@ -10851,7 +11954,7 @@ class FieldDropdown(tk.Frame):
         pw.attributes("-topmost", True)
         pw.configure(bg=self.accent)
         self.body = tk.Frame(pw, bg=self.C.BG)
-        self.body.pack(fill="both", expand=True, padx=1, pady=1)
+        self.body.pack(fill="both", expand=True, padx=S(1), pady=S(1))
         pw.bind("<MouseWheel>", lambda e: self._scroll(-1 if e.delta > 0 else 1))
         pw.bind("<Button-4>", lambda _e: self._scroll(-1))
         pw.bind("<Button-5>", lambda _e: self._scroll(1))
@@ -10933,7 +12036,7 @@ class FieldDropdown(tk.Frame):
             row = tk.Frame(self.body, bg=self.C.BG, cursor="hand2")
             row.pack(fill="x")
             name = tk.Label(row, text=v, font=(App.FONT, 10), fg=App.TEXT, bg=self.C.BG, anchor="w")
-            name.pack(side="left", padx=(12, 8), pady=6)
+            name.pack(side="left", padx=(S(12), S(8)), pady=S(6))
             parts = [row, name]
             note = self.notes.get(v)
             if note:
@@ -10942,7 +12045,7 @@ class FieldDropdown(tk.Frame):
                 parts.append(nl)
             tick_lbl = tk.Label(row, text="\u2713" if v == cur else "", font=(App.FONT, 9, "bold"),
                                 fg=self.accent, bg=self.C.BG, width=2)
-            tick_lbl.pack(side="right", padx=(0, 8))
+            tick_lbl.pack(side="right", padx=(0, S(8)))
             parts.append(tick_lbl)
             for w in parts:
                 w.bind("<Button-1>", lambda _e, val=v: self.choose(val))
@@ -10951,7 +12054,7 @@ class FieldDropdown(tk.Frame):
             self._rows.append((i, parts))
         if len(self.matches) > self.VISIBLE:
             tk.Label(self.body, text=f"{len(self.matches)} entries - scroll", font=(App.FONT, 7),
-                     fg=App.SUB, bg=self.C.BG).pack(fill="x", pady=(0, 3))
+                     fg=App.SUB, bg=self.C.BG).pack(fill="x", pady=(0, S(3)))
         self._paint()
         self._place()
 
@@ -11059,9 +12162,9 @@ class ImageAutocomplete(tk.Frame):
         self._thumbs = []
         self._rows = []
 
-        box = tk.Frame(self, bg=App.LOGBG, width=52, height=32, highlightthickness=1,
+        box = tk.Frame(self, bg=App.LOGBG, width=S(52), height=S(32), highlightthickness=1,
                        highlightbackground=App.BORDER)
-        box.pack(side="left", padx=(0, 6))
+        box.pack(side="left", padx=(0, S(6)))
         box.pack_propagate(False)
         self.preview = tk.Label(box, bg=App.LOGBG, fg=App.SUB, font=(App.FONT, 10, "bold"))
         self.preview.pack(expand=True)
@@ -11071,9 +12174,9 @@ class ImageAutocomplete(tk.Frame):
                               bg=App.LOGBG, fg=App.TEXT, insertbackground=App.TEXT, relief="flat",
                               highlightthickness=1, highlightbackground=App.BORDER,
                               highlightcolor=accent)
-        self.entry.pack(side="left", ipady=5)
+        self.entry.pack(side="left", ipady=S(5))
         arrow = block_icon_button(self, "chev_down", 18, App.SUB, App.TEXT, bg, self.toggle)
-        arrow.pack(side="left", padx=(4, 0))
+        arrow.pack(side="left", padx=(S(4), 0))
 
         self.entry.bind("<KeyPress>", self._key_press)
         self.entry.bind("<KeyRelease>", self._key_release)
@@ -11237,7 +12340,7 @@ class ImageAutocomplete(tk.Frame):
         pw.attributes("-topmost", True)
         pw.configure(bg=self.accent, highlightthickness=0)
         self.body = tk.Frame(pw, bg=App.CARD)
-        self.body.pack(fill="both", expand=True, padx=1, pady=1)
+        self.body.pack(fill="both", expand=True, padx=S(1), pady=S(1))
         pw.bind("<MouseWheel>", self._wheel)
         pw.bind("<Button-4>", lambda _e: self._scroll(-1))
         pw.bind("<Button-5>", lambda _e: self._scroll(1))
@@ -11313,17 +12416,17 @@ class ImageAutocomplete(tk.Frame):
             more = len(self.matches) - end
             tip = f"{len(self.matches)} pictures" + (f"  -  scroll for {more} more" if more > 0 else "")
             tk.Label(foot, text=tip, font=(App.FONT, 8), fg=App.SUB, bg=App.CARD,
-                     anchor="w").pack(side="left", padx=10, pady=(3, 4))
+                     anchor="w").pack(side="left", padx=S(10), pady=(S(3), S(4)))
             add = tk.Label(foot, text="+ Add a new picture", font=(App.FONT, 8, "bold"),
                            fg=App.ACCENT_TEXT, bg=App.CARD, cursor="hand2")
-            add.pack(side="right", padx=10)
+            add.pack(side="right", padx=S(10))
             add.bind("<Button-1>", lambda e, t=typed: self._add_menu(t, e))
         self._paint()
         self._place()
 
     def _render_empty(self, typed):
         box = tk.Frame(self.body, bg=App.CARD)
-        box.pack(fill="x", padx=12, pady=(10, 10))
+        box.pack(fill="x", padx=S(12), pady=(S(10), S(10)))
         if typed:
             tk.Label(box, text=f"No picture matches \u201c{typed}\u201d", font=(App.FONT, 9),
                      fg=App.TEXT, bg=App.CARD, anchor="w").pack(fill="x")
@@ -11332,21 +12435,21 @@ class ImageAutocomplete(tk.Frame):
                      anchor="w").pack(fill="x")
         add = tk.Label(box, text="+  Add this picture" if typed else "+  Add a picture",
                        font=(App.FONT, 10, "bold"), fg=App.ACCENT_TEXT, bg=App.ACCENT_BG,
-                       padx=14, pady=7, cursor="hand2")
-        add.pack(fill="x", pady=(8, 0))
+                       padx=S(14), pady=S(7), cursor="hand2")
+        add.pack(fill="x", pady=(S(8), 0))
         add.bind("<Button-1>", lambda e, t=typed: self._add_menu(t, e))
         add.bind("<Enter>", lambda _e: add.configure(bg=App.ACCENT_BG_HOVER))
         add.bind("<Leave>", lambda _e: add.configure(bg=App.ACCENT_BG))
         sub = (f"Saved as {safe_image_name(typed)} - a file or a screenshot you copied."
                if typed and safe_image_name(typed) else "A file, or a screenshot you copied.")
         tk.Label(box, text=sub, font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, anchor="w",
-                 justify="left", wraplength=300).pack(fill="x", pady=(5, 0))
+                 justify="left", wraplength=S(300)).pack(fill="x", pady=(S(5), 0))
 
     def _row(self, i, it):
         row = tk.Frame(self.body, bg=App.CARD, cursor="hand2")
         row.pack(fill="x")
-        tb = tk.Frame(row, bg=App.LOGBG, width=60, height=38)
-        tb.pack(side="left", padx=(8, 10), pady=4)
+        tb = tk.Frame(row, bg=App.LOGBG, width=S(60), height=S(38))
+        tb.pack(side="left", padx=(S(8), S(10)), pady=S(4))
         tb.pack_propagate(False)
         photo = block_thumb(it["name"], 56, 34)
         self._thumbs.append(photo)
@@ -11367,7 +12470,7 @@ class ImageAutocomplete(tk.Frame):
         tag = tk.Label(row, text="YOURS" if it["src"] == "yours" else "BUILT-IN",
                        font=(App.FONT, 7, "bold"), fg="#2dd4bf" if it["src"] == "yours" else App.SUB,
                        bg=App.CARD)
-        tag.pack(side="right", padx=10)
+        tag.pack(side="right", padx=S(10))
         follow = [row, col, name, sub, tag]
         for wdg in (row, tb, im, col, name, sub, tag):
             wdg.bind("<Button-1>", lambda _e, item=it: self.choose(item))
@@ -11519,7 +12622,7 @@ class ConditionBuilder(tk.Frame):
             self.on_change()
 
     def _pill(self, parent, text, on, command, wide=False):
-        lbl = tk.Label(parent, text=text, font=(App.FONT, 8, "bold"), padx=9 if wide else 7, pady=3,
+        lbl = tk.Label(parent, text=text, font=(App.FONT, 8, "bold"), padx=9 if wide else 7, pady=S(3),
                        cursor="hand2", bg=self.accent if on else App.LOGBG,
                        fg=App.BG if on else App.SUB, highlightthickness=1,
                        highlightbackground=self.accent if on else App.BORDER)
@@ -11536,32 +12639,32 @@ class ConditionBuilder(tk.Frame):
                          fg=App.TEXT, insertbackground=App.TEXT, relief="flat",
                          highlightthickness=1, highlightbackground=App.BORDER,
                          highlightcolor=self.accent)
-            e.pack(anchor="w", ipady=4)
+            e.pack(anchor="w", ipady=S(4))
             e.bind("<FocusIn>", lambda _e: self.on_focus() if self.on_focus else None, add="+")
             self.first_entry = e
             tk.Label(self, text="Advanced condition - write it like:  find a.png and not find b.png",
-                     font=(App.FONT, 8), fg=App.SUB, bg=self.bg_, anchor="w").pack(fill="x", pady=(3, 0))
+                     font=(App.FONT, 8), fg=App.SUB, bg=self.bg_, anchor="w").pack(fill="x", pady=(S(3), 0))
             return
         for i, t in enumerate(self.terms):
             if i:
                 op = self.ops[i - 1]
                 line = tk.Frame(self, bg=self.bg_)
-                line.pack(fill="x", pady=(5, 5))
-                tk.Frame(line, bg=App.BORDER, width=14, height=1).pack(side="left")
+                line.pack(fill="x", pady=(S(5), S(5)))
+                tk.Frame(line, bg=App.BORDER, width=S(14), height=S(1)).pack(side="left")
                 lbl = self._pill(line, op.get().upper(), True,
                                  lambda o=op: o.set("or" if o.get() == "and" else "and"), wide=True)
-                lbl.pack(side="left", padx=4)
+                lbl.pack(side="left", padx=S(4))
                 op.trace_add("write", lambda *_a, o=op, l=lbl: self._flip_look(o, l))
                 tk.Label(line, text="click to switch AND / OR", font=(App.FONT, 7), fg=App.SUB,
-                         bg=self.bg_).pack(side="left", padx=(4, 0))
+                         bg=self.bg_).pack(side="left", padx=(S(4), 0))
             row = tk.Frame(self, bg=self.bg_)
             row.pack(fill="x", anchor="w")
-            neg_btn = tk.Label(row, font=(App.FONT, 8, "bold"), padx=8, pady=5, cursor="hand2")
-            neg_btn.pack(side="left", padx=(0, 6))
+            neg_btn = tk.Label(row, font=(App.FONT, 8, "bold"), padx=S(8), pady=S(5), cursor="hand2")
+            neg_btn.pack(side="left", padx=(0, S(6)))
             self._paint_neg(neg_btn, t["neg"].get())
             neg_btn.bind("<Button-1>", lambda _e, tt=t, b=neg_btn: self._flip_neg(tt, b))
             tk.Label(row, text="find", font=(App.FONT, 9, "bold"), fg=self.accent,
-                     bg=self.bg_).pack(side="left", padx=(0, 8))
+                     bg=self.bg_).pack(side="left", padx=(0, S(8)))
             ac = ImageAutocomplete(row, t["img"], self.editor, self.accent, self.bg_, width=15,
                                    on_change=self.on_change, on_focus=self.on_focus)
             ac.pack(side="left")
@@ -11571,10 +12674,10 @@ class ConditionBuilder(tk.Frame):
             if len(self.terms) > 1:
                 x = block_icon_button(row, "x", 16, App.SUB, "#f87171", self.bg_,
                                       lambda tt=t: self._remove_term(tt))
-                x.pack(side="left", padx=(8, 0))
+                x.pack(side="left", padx=(S(8), 0))
         add = tk.Label(self, text="+ Add condition", font=(App.FONT, 8, "bold"), fg=App.ACCENT_TEXT,
                        bg=self.bg_, cursor="hand2")
-        add.pack(anchor="w", pady=(7, 0))
+        add.pack(anchor="w", pady=(S(7), 0))
         add.bind("<Button-1>", lambda _e: self._add_term())
         add.bind("<Enter>", lambda _e: add.configure(fg=App.TEXT))
         add.bind("<Leave>", lambda _e: add.configure(fg=App.ACCENT_TEXT))
@@ -11644,26 +12747,26 @@ class EmbedBuilderWindow(tk.Toplevel):
         self._loading = True
 
         bottom = tk.Frame(self, bg=App.BG)
-        bottom.pack(side="bottom", fill="x", padx=18, pady=(6, 14))
+        bottom.pack(side="bottom", fill="x", padx=S(18), pady=(S(6), S(14)))
         sw = editor.sw
         sw.flat_button(bottom, "Use this design", self.save).pack(side="right")
-        sw.flat_button(bottom, "Send test", self.send_test).pack(side="right", padx=(0, 8))
+        sw.flat_button(bottom, "Send test", self.send_test).pack(side="right", padx=(0, S(8)))
         sw.flat_button(bottom, "Cancel", self.destroy).pack(side="left")
         self.status = tk.Label(bottom, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
-                               anchor="w", wraplength=380, justify="left")
-        self.status.pack(side="left", fill="x", expand=True, padx=10)
-        self.meter = tk.Canvas(self, height=22, bg=App.BG, highlightthickness=0)
-        self.meter.pack(side="bottom", fill="x", padx=18)
+                               anchor="w", wraplength=S(380), justify="left")
+        self.status.pack(side="left", fill="x", expand=True, padx=S(10))
+        self.meter = ScaledCanvas(self, height=22, bg=App.BG, highlightthickness=0)
+        self.meter.pack(side="bottom", fill="x", padx=S(18))
 
         presets = tk.Frame(self, bg=App.BG)
-        presets.pack(side="top", fill="x", padx=18, pady=(14, 8))
+        presets.pack(side="top", fill="x", padx=S(18), pady=(S(14), S(8)))
         tk.Label(presets, text="Start from", font=(App.FONT, 9), fg=App.SUB, bg=App.BG).pack(side="left")
         for name, preset in self.PRESETS.items():
-            self._chip(presets, name, lambda p=preset: self.load(p)).pack(side="left", padx=(8, 0))
+            self._chip(presets, name, lambda p=preset: self.load(p)).pack(side="left", padx=(S(8), 0))
 
         body = tk.Frame(self, bg=App.BG)
-        body.pack(side="top", fill="both", expand=True, padx=18)
-        left = tk.Frame(body, bg=App.BG, width=400)
+        body.pack(side="top", fill="both", expand=True, padx=S(18))
+        left = tk.Frame(body, bg=App.BG, width=S(400))
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
         self.form_cv = tk.Canvas(left, bg=App.BG, highlightthickness=0)
@@ -11678,7 +12781,7 @@ class EmbedBuilderWindow(tk.Toplevel):
         self.form_cv.bind("<Configure>", lambda e: self.form_cv.itemconfigure(win, width=e.width - 8))
         self.preview = tk.Canvas(body, bg=self.CHAT, highlightthickness=1,
                                  highlightbackground=App.BORDER, width=500)
-        self.preview.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        self.preview.pack(side="left", fill="both", expand=True, padx=(S(14), 0))
         self.preview.bind("<Configure>", lambda _e: self.refresh())
         self.bind("<MouseWheel>", lambda e: self._wheel(e, -1 if e.delta > 0 else 1))
         self.bind("<Button-4>", lambda e: self._wheel(e, -1))
@@ -11687,10 +12790,10 @@ class EmbedBuilderWindow(tk.Toplevel):
 
         self._build_form()
         self.load(spec)
-        w, h = 960, min(720, self.winfo_screenheight() - 90)
+        w, h = S(960), min(S(720), self.winfo_screenheight() - S(90))
         self.geometry(f"{w}x{h}+{max(0, editor.winfo_x() - 40)}+{max(0, editor.winfo_y())}")
         remember_window(self, "embed_builder")
-        self.minsize(820, 520)
+        self.minsize(S(820), S(520))
         style_title_bar(self, App.BG)
         nav_attach(self, "embed builder", editor.sw.app)
         reveal_window(self)
@@ -11705,7 +12808,7 @@ class EmbedBuilderWindow(tk.Toplevel):
     # ----- form -----
     def _chip(self, parent, text, command):
         lbl = tk.Label(parent, text=text, font=(App.FONT, 8, "bold"), fg=App.ACCENT_TEXT,
-                       bg=App.ACCENT_BG, padx=10, pady=3, cursor="hand2")
+                       bg=App.ACCENT_BG, padx=S(10), pady=S(3), cursor="hand2")
         lbl.bind("<Button-1>", lambda _e: command())
         lbl.bind("<Enter>", lambda _e: lbl.configure(bg=App.ACCENT_BG_HOVER))
         lbl.bind("<Leave>", lambda _e: lbl.configure(bg=App.ACCENT_BG))
@@ -11718,7 +12821,7 @@ class EmbedBuilderWindow(tk.Toplevel):
 
     def _text(self, parent, height):
         t = tk.Text(parent, height=height, width=10, wrap="word", font=(App.FONT, 10), bg=App.LOGBG,
-                    fg=App.TEXT, insertbackground=App.TEXT, relief="flat", undo=True, padx=6, pady=4,
+                    fg=App.TEXT, insertbackground=App.TEXT, relief="flat", undo=True, padx=S(6), pady=S(4),
                     highlightthickness=1, highlightbackground=App.BORDER, highlightcolor=App.ACCENT)
         t.bind("<KeyRelease>", lambda _e: self.changed())
         for seq in ("<<Paste>>", "<<Cut>>", "<<Undo>>", "<<Redo>>"):
@@ -11727,13 +12830,13 @@ class EmbedBuilderWindow(tk.Toplevel):
 
     def _label(self, text, parent=None):
         tk.Label(parent or self.form, text=text, font=(App.FONT, 8), fg=App.SUB, bg=App.BG,
-                 anchor="w").pack(fill="x", pady=(8, 2))
+                 anchor="w").pack(fill="x", pady=(S(8), S(2)))
 
     def _line(self, key, caption):
         self._label(caption)
         self.vars[key] = tk.StringVar()
         self.vars[key].trace_add("write", lambda *_: self.changed())
-        self._entry(self.form, self.vars[key]).pack(fill="x", ipady=4)
+        self._entry(self.form, self.vars[key]).pack(fill="x", ipady=S(4))
 
     def _build_form(self):
         self._line("content", "Message above the embed")
@@ -11748,18 +12851,18 @@ class EmbedBuilderWindow(tk.Toplevel):
         self.vars["color"].trace_add("write", lambda *_: self.changed())
         self.dots = {}
         for name in self.SWATCHES:
-            dot = tk.Canvas(row, width=24, height=24, bg=App.BG, highlightthickness=0, cursor="hand2")
+            dot = ScaledCanvas(row, width=24, height=24, bg=App.BG, highlightthickness=0, cursor="hand2")
             dot.pack(side="left")
             dot.bind("<Button-1>", lambda _e, n=name: self.vars["color"].set(n))
             self.dots[name] = dot
         e = self._entry(row, self.vars["color"])
         e.configure(width=9)
-        e.pack(side="left", padx=(8, 0), ipady=3)
+        e.pack(side="left", padx=(S(8), 0), ipady=S(3))
 
         self._label("Fields")
         self.field_box = tk.Frame(self.form, bg=App.BG)
         self.field_box.pack(fill="x")
-        self._chip(self.form, "+ Add field", self.add_field).pack(anchor="w", pady=(6, 0))
+        self._chip(self.form, "+ Add field", self.add_field).pack(anchor="w", pady=(S(6), 0))
 
         self._line("author", "Author name")
         self._line("author_icon", "Author icon link")
@@ -11774,28 +12877,28 @@ class EmbedBuilderWindow(tk.Toplevel):
             tk.Checkbutton(self.form, text=text, variable=self.vars[key], command=self.changed,
                            font=(App.FONT, 9), fg=App.TEXT, bg=App.BG, selectcolor=App.LOGBG,
                            activebackground=App.BG, activeforeground=App.TEXT, anchor="w",
-                           highlightthickness=0).pack(fill="x", pady=(6, 0))
+                           highlightthickness=0).pack(fill="x", pady=(S(6), 0))
 
     def _draw_fields(self):
         for w in self.field_box.winfo_children():
             w.destroy()
         for i, f in enumerate(self.fields):
             box = tk.Frame(self.field_box, bg=App.BG)
-            box.pack(fill="x", pady=(0, 8))
+            box.pack(fill="x", pady=(0, S(8)))
             head = tk.Frame(box, bg=App.BG)
             head.pack(fill="x")
             for icon, cmd in (("trash", lambda i=i: self.remove_field(i)),
                               ("chev_down", lambda i=i: self.move_field(i, 1)),
                               ("chev_up", lambda i=i: self.move_field(i, -1))):
                 block_icon_button(head, icon, 18, App.SUB, App.TEXT, App.BG, cmd).pack(
-                    side="right", padx=2)
+                    side="right", padx=S(2))
             tk.Checkbutton(head, text="inline", variable=f["inline"], command=self.changed,
                            font=(App.FONT, 8), fg=App.SUB, bg=App.BG, selectcolor=App.LOGBG,
                            activebackground=App.BG, highlightthickness=0).pack(side="right")
-            self._entry(head, f["name"]).pack(side="left", fill="x", expand=True, ipady=3)
+            self._entry(head, f["name"]).pack(side="left", fill="x", expand=True, ipady=S(3))
             t = self._text(box, 2)
             t.insert("1.0", f["value"])
-            t.pack(fill="x", pady=(3, 0))
+            t.pack(fill="x", pady=(S(3), 0))
             f["widget"] = t
 
     def _keep_fields(self):
@@ -12183,6 +13286,7 @@ class AddMacroDialog(tk.Toplevel):
     def __init__(self, parent, app, on_create):
         super().__init__(parent)
         self.sw, self.app, self.on_create = parent, app, on_create
+        self.packs, self.confirm = [], None     # packs waiting for a yes / no
         sw = parent
         self.title("Add a macro")
         try:
@@ -12195,19 +13299,19 @@ class AddMacroDialog(tk.Toplevel):
         self.attributes("-topmost", True)
 
         body = tk.Frame(self, bg=App.BG)
-        body.pack(fill="both", expand=True, padx=18, pady=16)
+        body.pack(fill="both", expand=True, padx=S(18), pady=S(16))
         tk.Label(body, text="Add a macro", font=(App.FONT, 13, "bold"), fg=App.TEXT,
                  bg=App.BG, anchor="w").pack(fill="x")
         tk.Label(body, text="Make your own, or bring one in.", font=(App.FONT, 9), fg=App.SUB,
-                 bg=App.BG, anchor="w").pack(fill="x", pady=(0, 12))
+                 bg=App.BG, anchor="w").pack(fill="x", pady=(0, S(12)))
 
         self.make_option(body, "Create a macro",
                          "Write it as a script, or record yourself doing it once.",
                          self.create).pack(fill="x")
 
         tk.Label(body, text="OR ADD A FILE", font=(App.FONT, 8, "bold"), fg=App.SUB, bg=App.BG,
-                 anchor="w").pack(fill="x", pady=(14, 6))
-        self.zone = tk.Canvas(body, width=380, height=120, bg=App.CARD, highlightthickness=0,
+                 anchor="w").pack(fill="x", pady=(S(14), S(6)))
+        self.zone = ScaledCanvas(body, width=380, height=120, bg=App.CARD, highlightthickness=0,
                               bd=0, cursor="hand2")
         self.zone.pack(fill="x")
         self.zone_state = "idle"
@@ -12217,16 +13321,18 @@ class AddMacroDialog(tk.Toplevel):
         self.zone.bind("<Button-1>", lambda _e: self.browse())
         self.zone.bind("<Enter>", lambda _e: self.set_zone("hover"))
         self.zone.bind("<Leave>", lambda _e: self.set_zone("idle"))
-        tk.Label(body, text=".ymir files are saved in Documents/ymir/Custom-Macros, "
+        self.files_note = tk.Label(body, text=".ymir files are saved in Documents/ymir/Custom-Macros, "
                             ".rec recordings in Documents/ymir/Recordings.",
                  font=(App.FONT, 8), fg=App.SUB, bg=App.BG, anchor="w", justify="left",
-                 wraplength=380).pack(fill="x", pady=(8, 0))
+                 wraplength=S(380))
+        self.files_note.pack(fill="x", pady=(S(8), 0))
 
         self.update_idletasks()
-        w, h = 420, self.winfo_reqheight()
+        w, h = S(420), self.winfo_reqheight()
         x = sw.winfo_x() + max(0, (sw.winfo_width() - w) // 2)
         y = sw.winfo_y() + 60
         self.geometry(f"{w}x{h}+{x}+{y}")
+        remember_window(self, "add_macro", keep=("x", "y"))
         try:
             style_title_bar(self, App.BG)
         except Exception:  # noqa: BLE001
@@ -12246,10 +13352,10 @@ class AddMacroDialog(tk.Toplevel):
                        cursor="hand2")
         t = tk.Label(box, text=title, font=(App.FONT, 10, "bold"), fg=App.TEXT, bg=App.CARD,
                      anchor="w", cursor="hand2")
-        t.pack(fill="x", padx=14, pady=(10, 0))
+        t.pack(fill="x", padx=S(14), pady=(S(10), 0))
         d = tk.Label(box, text=sub, font=(App.FONT, 9), fg=App.SUB, bg=App.CARD, anchor="w",
-                     justify="left", wraplength=350, cursor="hand2")
-        d.pack(fill="x", padx=14, pady=(0, 10))
+                     justify="left", wraplength=S(350), cursor="hand2")
+        d.pack(fill="x", padx=S(14), pady=(0, S(10)))
 
         def tint(on):
             colour = App.FIELD_HOVER if on else App.CARD
@@ -12299,6 +13405,63 @@ class AddMacroDialog(tk.Toplevel):
         except tk.TclError:
             pass
 
+    # ----- the yes / no for a pack, in this window -----
+    def ask_pack(self, path):
+        self.packs.append(path)
+        if self.confirm is None:
+            self.next_pack()
+
+    def next_pack(self):
+        if self.confirm is not None:
+            self.confirm.destroy()
+            self.confirm = None
+        while self.packs:
+            path = self.packs[0]
+            try:
+                name, details, warning = self.app.pack_summary(path)
+                break
+            except Exception as e:  # noqa: BLE001
+                self.packs.pop(0)
+                self.app.add_log(f"Error: could not add {os.path.basename(path)}: {e}")
+                self.flash("bad", "Nothing was added", "See the log for what went wrong.")
+        else:
+            self.zone.pack(fill="x", before=self.files_note)
+            self.fit()
+            return
+        self.zone.pack_forget()
+        box = self.confirm = tk.Frame(self.files_note.master, bg=App.CARD, highlightthickness=1,
+                                      highlightbackground=App.ACCENT_LINE)
+        box.pack(fill="x", before=self.files_note)
+        for text, font, colour, gap in ((f"Add {name}?", (App.FONT, 11, "bold"), App.TEXT, 12),
+                                        (details, (App.FONT, 9), App.TEXT, 4),
+                                        (warning, (App.FONT, 8), App.SUB, 8)):
+            tk.Label(box, text=text, font=font, fg=colour, bg=App.CARD, anchor="w", justify="left",
+                     wraplength=S(350)).pack(fill="x", padx=S(14), pady=(gap, 0))
+        row = tk.Frame(box, bg=App.CARD)
+        row.pack(fill="x", padx=S(14), pady=S(12))
+        for text, yes, bg, fg in (("Yes, add it", True, App.ACCENT_BG, App.ACCENT_TEXT),
+                                  ("No", False, App.FIELD_HOVER, App.TEXT)):
+            tk.Button(row, text=text, font=(App.FONT, 10, "bold"), bg=bg, fg=fg, activebackground=bg,
+                      activeforeground=fg, relief="flat", bd=0, padx=S(18), pady=S(5), cursor="hand2",
+                      command=lambda yes=yes: self.answer(yes)).pack(side="left", padx=(0, S(8)))
+        self.fit()
+
+    def answer(self, yes):
+        if not self.packs:
+            return
+        path = self.packs.pop(0)
+        ok = yes and self.app.add_pack_file(path)
+        more = bool(self.packs)
+        self.next_pack()
+        if yes and ok and not more:
+            self.flash("ok", "Added!", "It is picked now.", then_close=True)
+        elif yes and not ok:
+            self.flash("bad", "Nothing was added", "See the log for what went wrong.")
+
+    def fit(self):
+        self.update_idletasks()
+        self.geometry(f"{S(420)}x{self.winfo_reqheight()}")
+
     # ----- actions -----
     def create(self):
         cb = self.on_create
@@ -12319,6 +13482,10 @@ class AddMacroDialog(tk.Toplevel):
             added, bad = self.app.add_macro_files(paths)
         except Exception as e:  # noqa: BLE001
             self.flash("bad", "That didn't work", f"{type(e).__name__}: {e}")
+            return
+        if self.packs:          # the question is showing: stay open
+            return
+        if not (added or bad):
             return
         if added and not bad:
             self.flash("ok", "Added!" if added == 1 else f"Added {added} files", "It is picked now.",
@@ -12367,17 +13534,17 @@ class ManageMacrosWindow(tk.Toplevel):
         self.resizable(False, False)
 
         body = tk.Frame(self, bg=App.BG)
-        body.pack(fill="both", expand=True, padx=16, pady=14)
+        body.pack(fill="both", expand=True, padx=S(16), pady=S(14))
         tk.Label(body, text="Your macros", font=(App.FONT, 13, "bold"), fg=App.TEXT, bg=App.BG,
                  anchor="w").pack(fill="x")
         tk.Label(body, text="Click a name to rename it. The pencil edits, the bin deletes.",
-                 font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w").pack(fill="x", pady=(0, 10))
+                 font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w").pack(fill="x", pady=(0, S(10)))
 
         n = len(family_items())
         h = max(self.ROW_H * 2, min(self.ROW_H * max(n, 1), 360))
         wrap = tk.Frame(body, bg=App.BG)
         wrap.pack(fill="both", expand=True)
-        self.cv = tk.Canvas(wrap, width=540, height=h, bg=App.BG, highlightthickness=0, bd=0)
+        self.cv = ScaledCanvas(wrap, width=540, height=h, bg=App.BG, highlightthickness=0, bd=0)
         self.cv.pack(side="left", fill="both", expand=True)
         self.list = tk.Frame(self.cv, bg=App.BG)
         self.cv.create_window(0, 0, window=self.list, anchor="nw", tags="inner")
@@ -12387,16 +13554,16 @@ class ManageMacrosWindow(tk.Toplevel):
         self.list.bind("<MouseWheel>", self.wheel)
 
         self.status = tk.Label(body, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w",
-                               wraplength=540, justify="left")
-        self.status.pack(fill="x", pady=(8, 0))
+                               wraplength=S(540), justify="left")
+        self.status.pack(fill="x", pady=(S(8), 0))
         bar = tk.Frame(body, bg=App.BG)
-        bar.pack(fill="x", pady=(10, 0))
+        bar.pack(fill="x", pady=(S(10), 0))
         done = self.app_button(bar, "Done", self.destroy)
         done.pack(side="right")
 
         self.fill()
         self.update_idletasks()
-        w, hh = 580, self.winfo_reqheight()
+        w, hh = S(580), self.winfo_reqheight()
         x = parent.winfo_x() + max(0, (parent.winfo_width() - w) // 2)
         y = parent.winfo_y() + 50
         self.geometry(f"{w}x{hh}+{x}+{y}")
@@ -12412,7 +13579,7 @@ class ManageMacrosWindow(tk.Toplevel):
     # ----- pieces -----
     def app_button(self, parent, text, command):
         b = tk.Label(parent, text=text, font=(App.FONT, 9, "bold"), fg=App.ACCENT_TEXT, bg=App.ACCENT_BG,
-                     padx=16, pady=6, cursor="hand2", highlightthickness=1,
+                     padx=S(16), pady=S(6), cursor="hand2", highlightthickness=1,
                      highlightbackground=App.ACCENT_BG)
         b.bind("<Button-1>", lambda _e: command())
         b.bind("<Enter>", lambda _e: b.configure(bg=App.ACCENT_BG_HOVER, highlightbackground=App.ACCENT_LINE))
@@ -12430,9 +13597,9 @@ class ManageMacrosWindow(tk.Toplevel):
             pass
 
     def icon_button(self, parent, kind, color, hot, command, enabled=True):
-        cv = tk.Canvas(parent, width=34, height=30, bg=App.CARD, highlightthickness=0, bd=0,
+        cv = ScaledCanvas(parent, width=34, height=30, bg=App.CARD, highlightthickness=0, bd=0,
                        cursor="hand2" if enabled else "arrow")
-        scale = max(1.0, self.winfo_fpixels("1i") / 96)
+        scale = icon_scale(self)
 
         def draw(on=False):
             cv.delete("all")
@@ -12455,22 +13622,22 @@ class ManageMacrosWindow(tk.Toplevel):
         items += [(k, n, t) for k, n, _f in list_rec_macros() for t in ("rec",)]
         if not items:
             tk.Label(self.list, text="No macros yet. Press + to make or add one.",
-                     font=(App.FONT, 10), fg=App.SUB, bg=App.BG, pady=24).pack(fill="x")
+                     font=(App.FONT, 10), fg=App.SUB, bg=App.BG, pady=S(24)).pack(fill="x")
             return
         for key, name, kind in items:
             self.add_row(key, name, kind)
 
     def add_row(self, key, name, kind):
         row = tk.Frame(self.list, bg=App.CARD, highlightthickness=1, highlightbackground=App.FIELD_EDGE)
-        row.pack(fill="x", pady=(0, 6))
+        row.pack(fill="x", pady=(0, S(6)))
         # laid out like the dropdown: the file-type tag first, then the name, then the author
         shown = "fisch" if kind == "ymir" and custom_macro_is_fisch(key) else kind
-        ModernDropdown.make_tag(ModernDropdown, row, shown, App.CARD, padx=(12, 0))
+        ModernDropdown.make_tag(ModernDropdown, row, shown, App.CARD, padx=(S(12), 0))
         if is_builtin(key):         # no rename / share / edit / delete
             tk.Label(row, text=name, font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD).pack(
-                side="left", pady=14, padx=(10, 0))
+                side="left", pady=S(14), padx=(S(10), 0))
             tk.Label(row, text="built in", font=(App.FONT, 8), fg=App.SUB, bg=App.CARD).pack(
-                side="left", padx=(8, 0))
+                side="left", padx=(S(8), 0))
             for w in [row] + row.winfo_children():
                 w.bind("<MouseWheel>", self.wheel)
             self.rows.append({"key": key, "frame": row})
@@ -12480,22 +13647,22 @@ class ManageMacrosWindow(tk.Toplevel):
         entry = tk.Entry(row, textvariable=var, font=(App.FONT, 10), fg=App.TEXT, bg=App.FIELD,
                          insertbackground=App.TEXT, relief="flat", highlightthickness=1,
                          highlightbackground=App.FIELD_EDGE, highlightcolor=App.ACCENT)
-        entry.pack(side="left", fill="x", expand=True, ipady=4, pady=10, padx=(10, 0))
+        entry.pack(side="left", fill="x", expand=True, ipady=S(4), pady=S(10), padx=(S(10), 0))
         by = custom_macro_author(key) if kind == "ymir" else ""
         if by:
             tk.Label(row, text="by " + (by if len(by) <= 16 else by[:15].rstrip() + "\u2026"),
-                     font=(App.FONT, 8), fg=App.SUB, bg=App.CARD).pack(side="left", padx=(8, 0))
+                     font=(App.FONT, 8), fg=App.SUB, bg=App.CARD).pack(side="left", padx=(S(8), 0))
 
         rec = {"key": key, "frame": row, "entry": entry, "var": var, "kind": kind, "name": name}
         if kind == "ymir":
             b = self.app_button(row, "Share", lambda r=rec: self.share(r))
-            b.configure(padx=8, pady=3)
-            b.pack(side="left", padx=(6, 0))
+            b.configure(padx=S(8), pady=S(3))
+            b.pack(side="left", padx=(S(6), 0))
         edit = self.icon_button(row, "edit", ModernDropdown.ACCENT, "#7fb0ff",
                                 lambda r=rec: self.edit(r), enabled=(kind == "ymir"))
-        edit.pack(side="left", padx=(2, 0))
+        edit.pack(side="left", padx=(S(2), 0))
         trash = self.icon_button(row, "trash", self.RED, self.RED_HOT, lambda r=rec: self.delete(r))
-        trash.pack(side="left", padx=(0, 8))
+        trash.pack(side="left", padx=(0, S(8)))
         entry.bind("<Return>", lambda _e, r=rec: (self.rename(r), self.focus_set()))
         entry.bind("<FocusOut>", lambda _e, r=rec: self.rename(r))
         entry.bind("<Escape>", lambda _e, r=rec: (r["var"].set(r["name"]), self.focus_set()) and "break")
@@ -12548,6 +13715,8 @@ class ManageMacrosWindow(tk.Toplevel):
             rec["var"].set(rec["name"])
             return
         picked = settings["family"] == rec["key"]
+        if new_key != rec["key"]:
+            move_config_data(rec["key"], new_key)
         rec["key"], rec["name"] = new_key, new
         self.say(f"Renamed to {new}")
         self.app.macros_changed(new_key if picked else None)
@@ -12600,6 +13769,7 @@ class ManageMacrosWindow(tk.Toplevel):
             self.say(f"Could not delete: {e}", error=True)
             return
         was_picked = settings["family"] == rec["key"]
+        move_config_data(rec["key"])
         rec["frame"].destroy()
         self.rows.remove(rec)
         self.say(f"Deleted {name}")
@@ -12622,7 +13792,11 @@ class MacroEditorWindow(tk.Toplevel):
         prepare_window(self)
         self.sw = settings_win
         self.key = key                          # None = a new macro
-        self.orig_file = custom_filename(key) if key else None
+        # a built in macro is only a starting point: saving makes a new file and leaves it alone
+        self.builtin = key if key and is_builtin(key) else None
+        self.orig_file = custom_filename(key) if key and not self.builtin else None
+        self.builtin_names = set()      # names the copy may not use (filled by load)
+        self.name_fade = None
         self.say_job = None
         self.rec = None
         self.indicator = None
@@ -12634,42 +13808,46 @@ class MacroEditorWindow(tk.Toplevel):
         self.configure(bg=App.BG)
         self.transient(settings_win)
         self.attributes("-topmost", True)
-        self.minsize(520, 460)
+        self.minsize(S(520), S(460))
         self.protocol("WM_DELETE_WINDOW", self.close)
 
         # bottom bar first, so it always stays visible
         bottom = tk.Frame(self, bg=App.BG)
-        bottom.pack(side="bottom", fill="x", padx=18, pady=(8, 14))
-        tk.Frame(self, bg=App.BORDER, height=1).pack(side="bottom", fill="x", padx=18)
+        bottom.pack(side="bottom", fill="x", padx=S(18), pady=(S(8), S(14)))
+        tk.Frame(self, bg=App.BORDER, height=S(1)).pack(side="bottom", fill="x", padx=S(18))
         self.note = tk.Label(self, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
-                             anchor="w", justify="left", wraplength=480)
-        self.note.pack(side="bottom", fill="x", padx=18, pady=(0, 2))
+                             anchor="w", justify="left", wraplength=S(480))
+        self.note.pack(side="bottom", fill="x", padx=S(18), pady=(0, S(2)))
         self._btn(bottom, "Save", self.save, primary=True).pack(side="right")
-        if key:
-            self._btn(bottom, "Delete", self.delete, fg="#f87171").pack(side="right", padx=(0, 8))
+        if key and not self.builtin:
+            self._btn(bottom, "Delete", self.delete, fg="#f87171").pack(side="right", padx=(0, S(8)))
         self._btn(bottom, "Open folder", self.open_folder).pack(side="left")
 
         # header card: the name and the author
         card = tk.Frame(self, bg=App.CARD, highlightthickness=1, highlightbackground=App.BORDER)
-        card.pack(side="top", fill="x", padx=18, pady=(16, 0))
+        card.pack(side="top", fill="x", padx=S(18), pady=(S(16), 0))
         top = tk.Frame(card, bg=App.CARD)
-        top.pack(fill="x", padx=16, pady=(12, 14))
+        top.pack(fill="x", padx=S(16), pady=(S(12), S(14)))
         top.columnconfigure(0, weight=3, uniform="head")
         top.columnconfigure(1, weight=1, uniform="head")
         tk.Label(top, text="NAME", font=(App.FONT, 8, "bold"), fg=App.SUB, bg=App.CARD,
                  anchor="w").grid(row=0, column=0, sticky="w")
         tk.Label(top, text="AUTHOR  (optional)", font=(App.FONT, 8, "bold"), fg=App.SUB, bg=App.CARD,
-                 anchor="w").grid(row=0, column=1, sticky="w", padx=(16, 0))
+                 anchor="w").grid(row=0, column=1, sticky="w", padx=(S(16), 0))
         self.v_name = tk.StringVar()
-        tk.Entry(top, textvariable=self.v_name, font=(App.FONT, 12, "bold"), bg=App.LOGBG,
-                 fg=App.TEXT, insertbackground=App.TEXT, relief="flat", highlightthickness=1,
-                 highlightbackground=App.BORDER, highlightcolor=App.ACCENT).grid(
-            row=1, column=0, sticky="ew", ipady=6, pady=(4, 0))
+        self.name_entry = tk.Entry(top, textvariable=self.v_name, font=(App.FONT, 12, "bold"),
+                                   bg=App.LOGBG, fg=App.TEXT, insertbackground=App.TEXT, relief="flat",
+                                   highlightthickness=1, highlightbackground=App.BORDER,
+                                   highlightcolor=App.ACCENT)
+        self.name_entry.grid(row=1, column=0, sticky="ew", ipady=S(6), pady=(S(4), 0))
+        self.name_warn = tk.Label(top, text="", font=(App.FONT, 8), fg="#f87171", bg=App.CARD)
+        self.name_warn.grid(row=0, column=0, sticky="e")
+        self.v_name.trace_add("write", lambda *_a: self.check_name())
         self.v_author = tk.StringVar()
         author = tk.Entry(top, textvariable=self.v_author, font=(App.FONT, 12), bg=App.LOGBG,
                           fg=App.TEXT, insertbackground=App.TEXT, relief="flat", highlightthickness=1,
                           highlightbackground=App.BORDER, highlightcolor=App.ACCENT)
-        author.grid(row=1, column=1, sticky="ew", ipady=6, pady=(4, 0), padx=(16, 0))
+        author.grid(row=1, column=1, sticky="ew", ipady=S(6), pady=(S(4), 0), padx=(S(16), 0))
         hint = tk.Label(author, text="you", font=(App.FONT, 12), fg=App.SUB, bg=App.LOGBG, cursor="xterm")
         hint.place(x=6, rely=0.5, anchor="w")               # the greyed "you" while the box is empty
         hint.bind("<Button-1>", lambda _e: author.focus_set())
@@ -12681,46 +13859,46 @@ class MacroEditorWindow(tk.Toplevel):
                 hint.place(x=6, rely=0.5, anchor="w")
         self.v_author.trace_add("write", show_hint)
         tk.Label(top, text="TAG", font=(App.FONT, 8, "bold"), fg=App.SUB, bg=App.CARD,
-                 anchor="w").grid(row=2, column=0, sticky="w", pady=(10, 0))
+                 anchor="w").grid(row=2, column=0, sticky="w", pady=(S(10), 0))
         self.v_tag = tk.StringVar(value="None")
         Picker(top, self.v_tag, [("None", "plain .ymir", "ymir"),
                                  ("Fisch", "made for Fisch", "fisch")]).grid(
-            row=3, column=0, sticky="w", pady=(4, 0))
+            row=3, column=0, sticky="w", pady=(S(4), 0))
 
         # --- tab strip: Script | Blocks | Guide, underlined like a page header; Help on the right ---
         tab_bar = tk.Frame(self, bg=App.BG)
-        tab_bar.pack(side="top", fill="x", padx=18, pady=(12, 0))
+        tab_bar.pack(side="top", fill="x", padx=S(18), pady=(S(12), 0))
         self._active_tab = "blocks"   # start in Blocks mode
         self._tab_btns = {}
         for tid, tlabel, ticon in (("script", "Script", "tab_script"), ("blocks", "Blocks", "tab_blocks"),
                                    ("guide", "Guide", "tab_guide")):
             b = TabButton(tab_bar, tlabel, ticon, lambda t=tid: self._switch_tab(t))
-            b.pack(side="left", padx=(0, 4))
+            b.pack(side="left", padx=(0, S(4)))
             self._tab_btns[tid] = b
         self.help_btn = self._help_button(tab_bar)
-        self.help_btn.pack(side="right", pady=(0, 6))
-        tk.Frame(self, bg=App.BORDER, height=1).pack(side="top", fill="x", padx=18)
+        self.help_btn.pack(side="right", pady=(0, S(6)))
+        tk.Frame(self, bg=App.BORDER, height=S(1)).pack(side="top", fill="x", padx=S(18))
         self._paint_tabs()
 
         # --- tool bar (script mode tools) ---
         bar = tk.Frame(self, bg=App.BG)
-        bar.pack(side="top", fill="x", padx=18, pady=(6, 0))
+        bar.pack(side="top", fill="x", padx=S(18), pady=(S(6), 0))
         self._bar_frame = bar
         self.rec_btn = self._btn(bar, "Record", self.start_record)
         self.rec_btn.pack(side="left")
-        self._btn(bar, "Pick click spot", self.pick_click).pack(side="left", padx=(8, 0))
-        self._btn(bar, "Check", self.check).pack(side="left", padx=(8, 0))
-        self._btn(bar, "Tidy", self.tidy).pack(side="left", padx=(8, 0))
+        self._btn(bar, "Pick click spot", self.pick_click).pack(side="left", padx=(S(8), 0))
+        self._btn(bar, "Check", self.check).pack(side="left", padx=(S(8), 0))
+        self._btn(bar, "Tidy", self.tidy).pack(side="left", padx=(S(8), 0))
         self._btn(bar, "Images", lambda: self.sw.open_asset_window("Macros")).pack(
-            side="left", padx=(8, 0))
+            side="left", padx=(S(8), 0))
 
         # --- script text editor (shown in "script" tab) ---
         self._script_wrap = tk.Frame(self, bg=App.BG)
-        self._script_wrap.pack(side="top", fill="both", expand=True, padx=18, pady=(4, 6))
+        self._script_wrap.pack(side="top", fill="both", expand=True, padx=S(18), pady=(S(4), S(6)))
         self.text = tk.Text(self._script_wrap, font=("Consolas", 10), bg=App.LOGBG, fg=App.TEXT,
                             insertbackground=App.TEXT, relief="flat", undo=True, wrap="none",
                             highlightthickness=1, highlightbackground=App.BORDER,
-                            highlightcolor=App.ACCENT, padx=8, pady=6)
+                            highlightcolor=App.ACCENT, padx=S(8), pady=S(6))
         sb = ttk.Scrollbar(self._script_wrap, orient="vertical", command=self.text.yview)
         self.text.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -12753,7 +13931,7 @@ class MacroEditorWindow(tk.Toplevel):
         # Blocks is default: hide script UI, show block wrap
         self._bar_frame.pack_forget()
         self._script_wrap.pack_forget()
-        self._block_wrap.pack(side="top", fill="both", expand=True, padx=14, pady=(4, 6))
+        self._block_wrap.pack(side="top", fill="both", expand=True, padx=S(14), pady=(S(4), S(6)))
 
         self.load()
         self.load_guide()
@@ -12763,9 +13941,9 @@ class MacroEditorWindow(tk.Toplevel):
         self._snap = self._state()          # how it looked when it opened: the Close question compares to it
         self.update_idletasks()
         x, y = settings_win.winfo_x() + 30, settings_win.winfo_y() + 30
-        x = max(0, min(x, self.winfo_screenwidth() - 1084))
-        self.geometry(f"1080x760+{x}+{y}")
-        self.minsize(940, 560)
+        x = max(0, min(x, self.winfo_screenwidth() - S(1084)))
+        self.geometry(f"{S(1080)}x{S(760)}+{x}+{y}")
+        self.minsize(S(940), S(560))
         remember_window(self, "macro_editor")
         style_title_bar(self, App.BG)
         nav_attach(self, "edit macro", settings_win.app)
@@ -12779,7 +13957,7 @@ class MacroEditorWindow(tk.Toplevel):
         """A quiet outlined button (a filled one for the main action) - the editor's look."""
         base = App.ACCENT if primary else App.CARD
         hover = App.ACCENT_LINE if primary else App.FIELD_HOVER
-        b = tk.Label(parent, text=text, font=(App.FONT, 9, "bold"), padx=14, pady=5,
+        b = tk.Label(parent, text=text, font=(App.FONT, 9, "bold"), padx=S(14), pady=S(5),
                      cursor="hand2", bg=base, fg=(App.BG if primary else (fg or App.TEXT)),
                      highlightthickness=1, highlightbackground=base if primary else App.BORDER)
         b.bind("<Enter>", lambda _e: b.configure(bg=hover))
@@ -12792,11 +13970,11 @@ class MacroEditorWindow(tk.Toplevel):
         f = tk.Frame(parent, bg=App.ACCENT_BG, cursor="hand2", highlightthickness=1,
                      highlightbackground=App.ACCENT_LINE)
         row = tk.Frame(f, bg=App.ACCENT_BG)
-        row.pack(padx=14, pady=6)
+        row.pack(padx=S(14), pady=S(6))
         cv = block_icon(row, "help", 18, App.ACCENT_TEXT, App.ACCENT_BG)
         cv.pack(side="left")
         lbl = tk.Label(row, text="Help", font=(App.FONT, 10, "bold"), fg=App.ACCENT_TEXT,
-                       bg=App.ACCENT_BG, padx=6)
+                       bg=App.ACCENT_BG, padx=S(6))
         lbl.pack(side="left")
 
         def paint(on):
@@ -12863,20 +14041,20 @@ class MacroEditorWindow(tk.Toplevel):
         self._active_tab = tid
         # show the new one
         if tid == "script":
-            self._bar_frame.pack(side="top", fill="x", padx=18, pady=(6, 0))
-            self._script_wrap.pack(side="top", fill="both", expand=True, padx=18, pady=(4, 6))
+            self._bar_frame.pack(side="top", fill="x", padx=S(18), pady=(S(6), 0))
+            self._script_wrap.pack(side="top", fill="both", expand=True, padx=S(18), pady=(S(4), S(6)))
             self.highlight()
-            self.minsize(520, 460)
+            self.minsize(S(520), S(460))
         else:
             if tid == "blocks":
                 # (only rebuilt when the script changed, so a visit to Guide keeps the undo history)
                 if self.text.get("1.0", "end-1c") != self._blocks_src:
                     self._populate_blocks()
-                self._block_wrap.pack(side="top", fill="both", expand=True, padx=14, pady=(4, 6))
+                self._block_wrap.pack(side="top", fill="both", expand=True, padx=S(14), pady=(S(4), S(6)))
             else:
-                self._guide_wrap.pack(side="top", fill="both", expand=True, padx=18, pady=(6, 6))
+                self._guide_wrap.pack(side="top", fill="both", expand=True, padx=S(18), pady=(S(6), S(6)))
                 self.preview_soon()
-            self.minsize(940, 560)
+            self.minsize(S(940), S(560))
         self._paint_tabs()
         self._help_follow_tab()
 
@@ -12888,7 +14066,7 @@ class MacroEditorWindow(tk.Toplevel):
         self._preview_job = None
         self._guide_view = "split"
         bar = tk.Frame(self._guide_wrap, bg=App.BG)
-        bar.pack(side="top", fill="x", pady=(0, 6))
+        bar.pack(side="top", fill="x", pady=(0, S(6)))
         for i, (label, command) in enumerate((
                 ("Template", self.guide_insert_template),
                 ("Add picture", self.guide_add_picture),
@@ -12897,10 +14075,10 @@ class MacroEditorWindow(tk.Toplevel):
                 ("List", lambda: self.guide_prefix("- ")))):
             self._btn(bar, label, command).pack(side="left", padx=(8 if i else 0, 0))
         self._view_btns = {}
-        seg = tk.Frame(bar, bg=App.BORDER, padx=1, pady=1)
+        seg = tk.Frame(bar, bg=App.BORDER, padx=S(1), pady=S(1))
         seg.pack(side="right")
         for mode, label in (("edit", "Edit"), ("split", "Split"), ("preview", "Preview")):
-            b = tk.Label(seg, text=label, font=(App.FONT, 9, "bold"), padx=12, pady=3,
+            b = tk.Label(seg, text=label, font=(App.FONT, 9, "bold"), padx=S(12), pady=S(3),
                          cursor="hand2")
             b.pack(side="left")
             b.bind("<Button-1>", lambda _e, m=mode: self.set_guide_view(m))
@@ -12915,7 +14093,7 @@ class MacroEditorWindow(tk.Toplevel):
                                   fg=App.TEXT, insertbackground=App.TEXT, relief="flat",
                                   undo=True, wrap="word", width=1, highlightthickness=1,
                                   highlightbackground=App.BORDER, highlightcolor=App.ACCENT,
-                                  padx=8, pady=6)
+                                  padx=S(8), pady=S(6))
         sb = ttk.Scrollbar(self._guide_edit, orient="vertical", command=self.guide_text.yview)
         self.guide_text.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -13083,12 +14261,12 @@ class MacroEditorWindow(tk.Toplevel):
         ("Keyboard", ["press", "doubletap", "hold", "spam", "down", "up"]),
         ("Movement", ["moverel"]),
         ("Mouse", ["click", "spamclick", "mousedown", "mouseup", "move", "imgclick", "reel"]),
-        ("Timing", ["wait"]),
+        ("Timing", ["wait", "waitgone"]),
         ("Recording", ["rec", "_recimport"]),
-        ("Logic", ["initial", "step", "if", "repeat", "listen", "together"]),
+        ("Logic", ["initial", "step", "if", "repeat", "listen", "together", "schedule"]),
         ("Output", ["action", "loot", "log", "status", "_comment"]),
-        ("Discord", ["discord", "discordshot", "discordembed"]),
-        ("Functions", ["stop"]),
+        ("Discord", ["discord", "discordshot", "discordembed", "discordgraph"]),
+        ("Functions", ["stop", "addrun", "adderror", "resettime", "runsname", "errorsname"]),
     ]
 
     def _build_block_panel(self):
@@ -13106,9 +14284,9 @@ class MacroEditorWindow(tk.Toplevel):
         self.bind("<Button-1>", self._close_floating, add="+")
 
         top = tk.Frame(bw, bg=App.BG)
-        top.pack(side="top", fill="x", pady=(0, 8))
+        top.pack(side="top", fill="x", pady=(0, S(8)))
         add_btn = tk.Label(top, text="+  Add block", font=(App.FONT, 9, "bold"),
-                           fg=App.ACCENT_TEXT, bg=App.ACCENT_BG, padx=14, pady=6, cursor="hand2")
+                           fg=App.ACCENT_TEXT, bg=App.ACCENT_BG, padx=S(14), pady=S(6), cursor="hand2")
         add_btn.pack(side="left")
         add_btn.bind("<Button-1>", lambda _e: self._show_picker())
         add_btn.bind("<Enter>", lambda _e: add_btn.configure(bg=App.ACCENT_BG_HOVER))
@@ -13116,29 +14294,29 @@ class MacroEditorWindow(tk.Toplevel):
         self._add_action_btn = add_btn
         self._undo_btn = block_icon_button(top, "undo", 20, App.SUB, App.TEXT, App.BG,
                                            self._undo_blocks)
-        self._undo_btn.pack(side="left", padx=(14, 0))
+        self._undo_btn.pack(side="left", padx=(S(14), 0))
         self._redo_btn = block_icon_button(top, "redo", 20, App.SUB, App.TEXT, App.BG,
                                            self._redo_blocks)
-        self._redo_btn.pack(side="left", padx=(8, 0))
+        self._redo_btn.pack(side="left", padx=(S(8), 0))
         self._count_lbl = tk.Label(top, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG)
-        self._count_lbl.pack(side="left", padx=(14, 0))
+        self._count_lbl.pack(side="left", padx=(S(14), 0))
 
         self._block_search_v = tk.StringVar()
         se = tk.Entry(top, textvariable=self._block_search_v, font=(App.FONT, 9),
                       bg=App.LOGBG, fg=App.TEXT, insertbackground=App.TEXT,
                       relief="flat", highlightthickness=1, highlightbackground=App.BORDER,
                       highlightcolor=App.ACCENT, width=20)
-        se.pack(side="right", ipady=5)
+        se.pack(side="right", ipady=S(5))
         tk.Label(top, text="find", font=(App.FONT, 8), fg=App.SUB, bg=App.BG).pack(
-            side="right", padx=(0, 6))
+            side="right", padx=(0, S(6)))
         self._block_search_v.trace_add("write", lambda *_: self._repack_blocks())
 
         main = tk.Frame(bw, bg=App.BG)
         main.pack(side="top", fill="both", expand=True)
         # the side window: block library, or the settings of the selected block
-        self._side = tk.Frame(main, bg=App.CARD, width=350, highlightthickness=1,
+        self._side = tk.Frame(main, bg=App.CARD, width=S(350), highlightthickness=1,
                               highlightbackground=App.BORDER)
-        self._side.pack(side="right", fill="y", padx=(10, 0))
+        self._side.pack(side="right", fill="y", padx=(S(10), 0))
         self._side.pack_propagate(False)
         self._side_key, self._side_row, self._side_canvas = None, None, None
         self._lib_open, self._lib_target = False, (None, None)
@@ -13158,13 +14336,13 @@ class MacroEditorWindow(tk.Toplevel):
         self._block_inner.bind("<Configure>", self._on_block_inner_configure)
         self._block_canvas.bind("<Configure>", self._on_block_canvas_configure)
         self._block_canvas.bind("<Button-1>", lambda _e: self._select(None))
-        self._drop_line = tk.Frame(self._block_inner, bg=App.ACCENT, height=3)
+        self._drop_line = tk.Frame(self._block_inner, bg=App.ACCENT, height=S(3))
 
         self._empty = tk.Frame(self._block_inner, bg=App.BG)
         tk.Label(self._empty, text="No blocks yet", font=(App.FONT, 12, "bold"), fg=App.TEXT,
-                 bg=App.BG).pack(pady=(0, 4))
+                 bg=App.BG).pack(pady=(0, S(4)))
         tk.Label(self._empty, text="Pick a block in the side window, or press the + below.",
-                 font=(App.FONT, 9), fg=App.SUB, bg=App.BG, wraplength=420).pack()
+                 font=(App.FONT, 9), fg=App.SUB, bg=App.BG, wraplength=S(420)).pack()
 
         # keyboard + wheel (the wheel has to be caught on the window: the cards are full of
         # entries that would swallow it)
@@ -13357,7 +14535,7 @@ class MacroEditorWindow(tk.Toplevel):
             if b.cmd in ("else", "end", "also"):
                 level = max(0, level - 1)
             lines.append(MACRO_INDENT * level + line)
-            if b.cmd in ("step", "if", "else", "repeat", "initial", "listen", "together", "also"):
+            if b.cmd in ("step", "if", "else", "repeat", "initial", "listen", "together", "also", "schedule"):
                 level += 1
         new_body = "\n".join(lines) + ("\n" if lines else "")
         old = self.text.get("1.0", "end-1c")
@@ -13386,7 +14564,7 @@ class MacroEditorWindow(tk.Toplevel):
         stack, used = [], set()
         rail = lambda o: _MacroBlockRow.RAIL.get(o.cmd, "#94a3b8")    # noqa: E731
         if not self._blocks:
-            self._empty.pack(fill="x", pady=(46, 14))
+            self._empty.pack(fill="x", pady=(S(46), S(14)))
         for i, b in enumerate(self._blocks):
             b.problem = ""
             b.unclosed = False
@@ -13447,7 +14625,7 @@ class MacroEditorWindow(tk.Toplevel):
             if q and q not in b.search_text():
                 show = False
             if show:
-                b.outer.pack(side="top", fill="x", padx=(6, 6))
+                b.outer.pack(side="top", fill="x", padx=(S(6), S(6)))
         for o in stack:
             o.unclosed = True
         if not q:
@@ -13468,19 +14646,19 @@ class MacroEditorWindow(tk.Toplevel):
                 slot.destroy()
             slot = self._slots[before] = self._make_slot(before, colors, empty, owner)
             slot.look = key_look
-        slot.pack(side="top", fill="x", padx=(6, 6))
+        slot.pack(side="top", fill="x", padx=(S(6), S(6)))
 
     def _make_slot(self, before, colors, empty, owner):
         outer = tk.Frame(self._block_inner, bg=App.BG)
         for c in colors:
-            tk.Frame(outer, bg=App.BG, width=22).pack(side="left", fill="y")
-            tk.Frame(outer, bg=mix_color(c, App.BG, 0.35), width=3).pack(side="left", fill="y")
+            tk.Frame(outer, bg=App.BG, width=S(22)).pack(side="left", fill="y")
+            tk.Frame(outer, bg=mix_color(c, App.BG, 0.35), width=S(3)).pack(side="left", fill="y")
         if colors:
-            tk.Frame(outer, bg=App.BG, width=12).pack(side="left", fill="y")
+            tk.Frame(outer, bg=App.BG, width=S(12)).pack(side="left", fill="y")
         accent = colors[-1] if colors else App.ACCENT
-        cv = tk.Canvas(outer, height=56 if empty else 34, width=60, bg=App.BG,
+        cv = ScaledCanvas(outer, height=56 if empty else 34, width=60, bg=App.BG,
                        highlightthickness=0, bd=0, cursor="hand2")
-        cv.pack(side="left", fill="x", expand=True, pady=3)
+        cv.pack(side="left", fill="x", expand=True, pady=S(3))
         if owner is None:
             text = "Add a block" if before is None else "Add a block here"
         else:
@@ -13815,7 +14993,7 @@ class MacroEditorWindow(tk.Toplevel):
                 elif n[0] == "if":
                     walk(n[2])
                     walk(n[3])
-                elif n[0] in ("repeat", "listen", "step", "initial"):
+                elif n[0] in ("repeat", "listen", "step", "initial", "schedule"):
                     walk(n[2])
         walk(program)
 
@@ -13971,18 +15149,18 @@ class MacroEditorWindow(tk.Toplevel):
 
     def _build_inspector(self, row):
         side, accent = self._side, row._accent
-        tk.Frame(side, bg=accent, height=4).pack(side="top", fill="x")
+        tk.Frame(side, bg=accent, height=S(4)).pack(side="top", fill="x")
         head = tk.Frame(side, bg=row._bg)
         head.pack(side="top", fill="x")
         tile = tk.Frame(head, bg=accent)
-        tile.pack(side="left", padx=(14, 12), pady=14)
-        block_icon(tile, row.cmd, 28, row._bg, accent).pack(padx=7, pady=7)
+        tile.pack(side="left", padx=(S(14), S(12)), pady=S(14))
+        block_icon(tile, row.cmd, 28, row._bg, accent).pack(padx=S(7), pady=S(7))
         tk.Label(head, text=row.title_lbl.cget("text").title() if row.cap else row.label,
                  font=(App.FONT, 13, "bold"), fg=App.TEXT, bg=row._bg, anchor="w").pack(
             side="left", fill="x", expand=True)
 
         foot = tk.Frame(side, bg=App.CARD)
-        foot.pack(side="bottom", fill="x", padx=14, pady=10)
+        foot.pack(side="bottom", fill="x", padx=S(14), pady=S(10))
         self.sw.flat_button(foot, "Done", lambda: self._select(None)).pack(side="left")
         if row.cmd != "end":
             rm = tk.Label(foot, text="Remove block", font=(App.FONT, 9, "bold"), fg="#f87171",
@@ -13994,13 +15172,13 @@ class MacroEditorWindow(tk.Toplevel):
         hint = BLOCK_HINTS.get(row.cmd)
         if hint:
             tk.Label(body, text=hint, font=(App.FONT, 9), fg=App.SUB, bg=App.CARD, anchor="w",
-                     justify="left", wraplength=300).pack(fill="x", padx=14, pady=(12, 0))
+                     justify="left", wraplength=S(300)).pack(fill="x", padx=S(14), pady=(S(12), 0))
         row.build_inspector(body)
 
     def _build_library(self):
         side = self._side
         head = tk.Frame(side, bg=App.CARD)
-        head.pack(side="top", fill="x", padx=14, pady=(14, 0))
+        head.pack(side="top", fill="x", padx=S(14), pady=(S(14), 0))
         tk.Label(head, text="Blocks", font=(App.FONT, 13, "bold"), fg=App.TEXT, bg=App.CARD,
                  anchor="w").pack(fill="x")
         tk.Label(head, text=self._picker_where(), font=(App.FONT, 9), fg=App.SUB, bg=App.CARD,
@@ -14009,10 +15187,10 @@ class MacroEditorWindow(tk.Toplevel):
         q = tk.Entry(side, textvariable=q_var, font=(App.FONT, 10), bg=App.LOGBG, fg=App.TEXT,
                      insertbackground=App.TEXT, relief="flat", highlightthickness=1,
                      highlightbackground=App.BORDER, highlightcolor=App.ACCENT)
-        q.pack(side="top", fill="x", padx=14, pady=10, ipady=5)
+        q.pack(side="top", fill="x", padx=S(14), pady=S(10), ipady=S(5))
         tip = tk.Label(side, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.CARD, anchor="nw",
-                       justify="left", wraplength=316, height=3)
-        tip.pack(side="bottom", fill="x", padx=14, pady=(6, 8))
+                       justify="left", wraplength=S(316), height=3)
+        tip.pack(side="bottom", fill="x", padx=S(14), pady=(S(6), S(8)))
         body = self._side_scroller(App.CARD)
         first = []
 
@@ -14020,13 +15198,13 @@ class MacroEditorWindow(tk.Toplevel):
             family = _MacroBlockRow._CMD_FAMILY.get(cmd, "other")
             bg, acc = _MacroBlockRow._FAMILY_COLORS[family]
             f = tk.Frame(parent, bg=bg, highlightthickness=1, highlightbackground=bg, cursor="hand2")
-            f.grid(row=line, column=col, sticky="nsew", padx=3, pady=3)
+            f.grid(row=line, column=col, sticky="nsew", padx=S(3), pady=S(3))
             sq = tk.Frame(f, bg=acc)
-            sq.pack(side="left", padx=(7, 8), pady=7)
+            sq.pack(side="left", padx=(S(7), S(8)), pady=S(7))
             ic = block_icon(sq, cmd, 18, bg, acc)
-            ic.pack(padx=4, pady=4)
+            ic.pack(padx=S(4), pady=S(4))
             lbl = tk.Label(f, text=BLOCK_LABELS.get(cmd, cmd), font=(App.FONT, 9, "bold"), fg=App.TEXT,
-                           bg=bg, anchor="w", justify="left", wraplength=94)
+                           bg=bg, anchor="w", justify="left", wraplength=S(94))
             lbl.pack(side="left", fill="x", expand=True)
 
             def over(on):
@@ -14050,15 +15228,15 @@ class MacroEditorWindow(tk.Toplevel):
                     continue
                 first.extend(found)
                 tk.Label(body, text=category, font=(App.FONT, 9, "bold"), fg=App.SUB, bg=App.CARD,
-                         anchor="w").pack(fill="x", padx=14, pady=(8, 2))
+                         anchor="w").pack(fill="x", padx=S(14), pady=(S(8), S(2)))
                 grid = tk.Frame(body, bg=App.CARD)
-                grid.pack(fill="x", padx=11)
+                grid.pack(fill="x", padx=S(11))
                 grid.columnconfigure((0, 1), weight=1, uniform="tile")
                 for n, c in enumerate(found):
                     tile(grid, c, n % 2, n // 2)
             if not first:
                 tk.Label(body, text="No block matches that.", font=(App.FONT, 9), fg=App.SUB,
-                         bg=App.CARD).pack(padx=14, pady=10, anchor="w")
+                         bg=App.CARD).pack(padx=S(14), pady=S(10), anchor="w")
         fill()
         q_var.trace_add("write", lambda *_: fill())
         q.bind("<Return>", lambda _e: first and self._pick(first[0]))
@@ -14112,9 +15290,9 @@ class MacroEditorWindow(tk.Toplevel):
             self._animate_drop_line(0)
         self._drop_line.pack_forget()
         if insert_at < len(self._blocks):
-            self._drop_line.pack(before=self._blocks[insert_at].outer, fill="x", padx=6)
+            self._drop_line.pack(before=self._blocks[insert_at].outer, fill="x", padx=S(6))
         else:
-            self._drop_line.pack(side="top", fill="x", padx=6)
+            self._drop_line.pack(side="top", fill="x", padx=S(6))
 
     # ----- the small animations of a drag -----
     def _ghost_open(self, row, grp, event):
@@ -14132,13 +15310,13 @@ class MacroEditorWindow(tk.Toplevel):
             g.attributes("-alpha", 0.0)
             g.configure(bg=row._accent)
             inner = tk.Frame(g, bg=row._bg)
-            inner.pack(padx=1, pady=1)
+            inner.pack(padx=S(1), pady=S(1))
             tile = tk.Frame(inner, bg=row._accent)
-            tile.pack(side="left", padx=(6, 8), pady=5)
-            block_icon(tile, row.cmd, 18, row._bg, row._accent).pack(padx=4, pady=4)
+            tile.pack(side="left", padx=(S(6), S(8)), pady=S(5))
+            block_icon(tile, row.cmd, 18, row._bg, row._accent).pack(padx=S(4), pady=S(4))
             extra = f"   +{len(grp) - 1} inside" if len(grp) > 2 else ""
             tk.Label(inner, text=row.label + extra, font=(App.FONT, 10, "bold"), fg=App.TEXT,
-                     bg=row._bg).pack(side="left", padx=(0, 14))
+                     bg=row._bg).pack(side="left", padx=(0, S(14)))
             g.geometry(f"+{event.x_root + 16}+{event.y_root + 10}")
             self._ghost = g
             self._ghost_fade(0, 0.9, 4)
@@ -14235,11 +15413,11 @@ class MacroEditorWindow(tk.Toplevel):
     }
     HL_KEY_CMDS = ("press", "tap", "doubletap", "dtap", "down", "up", "hold", "spam")
     HL_TEXT_CMDS = ("action", "loot", "log", "status", "discord", "discordshot", "discordembed")
-    HL_FLOW = ("initial", "step", "repeat", "end", "if", "else", "listen", "together", "also")
+    HL_FLOW = ("initial", "step", "repeat", "end", "if", "else", "listen", "together", "also", "schedule")
     HL_COND = ("not", "and", "or")
     HL_CMDS = (HL_KEY_CMDS + HL_TEXT_CMDS
                + ("wait", "sleep", "click", "spamclick", "imgclick", "move", "moverel", "find", "rec", "mousedown", "mouseup", "reel")
-               + MACRO_FUNCS)
+               + MACRO_FUNCS + ("waitgone", "discordgraph", "runsname", "errorsname"))
     HL_NUM_RE = re.compile(r"^-?\d+(\.\d+)?(-\d+(\.\d+)?)?$")
 
     def hl_soon(self, _event=None):
@@ -14340,7 +15518,7 @@ class MacroEditorWindow(tk.Toplevel):
         t = self.text
         before = t.get("insert linestart", "insert")
         indent = re.match(r"[ \t]*", before).group()
-        if self._first_word(before) in ("step", "if", "else", "repeat", "initial", "listen", "together", "also"):
+        if self._first_word(before) in ("step", "if", "else", "repeat", "initial", "listen", "together", "also", "schedule"):
             indent += MACRO_INDENT
         t.insert("insert", "\n" + indent)
         t.see("insert")
@@ -14384,7 +15562,7 @@ class MacroEditorWindow(tk.Toplevel):
             if word in ("end", "else", "also"):
                 level = max(0, level - 1)
             out.append(MACRO_INDENT * level + raw.strip() if raw.strip() else "")
-            if word in ("step", "if", "else", "repeat", "initial", "listen", "together", "also"):
+            if word in ("step", "if", "else", "repeat", "initial", "listen", "together", "also", "schedule"):
                 level += 1
         new = "\n".join(out)
         if new != t.get("1.0", "end-1c"):
@@ -14414,7 +15592,11 @@ class MacroEditorWindow(tk.Toplevel):
                 raw = ""
                 self.say(f"Could not read the file: {e}", error=True)
             meta, _prog, _err = parse_macro(raw)
-            self.v_name.set(meta.get("name") or os.path.splitext(self.orig_file)[0])
+            stem = os.path.splitext(custom_filename(self.key))[0]
+            self.v_name.set(meta.get("name") or stem)
+            if self.builtin:
+                self.builtin_names = {safe_macro_filename(n).lower() for n in (self.v_name.get(), stem)}
+                self.say("Built in macro: your changes are saved as a new macro.")
             self.v_author.set(meta.get("author") or "")
             self.v_tag.set("Fisch" if meta.get("tag", "").lower() == "fisch" else "None")
             kept, dropped, dropped_a = [], False, False
@@ -14436,6 +15618,44 @@ class MacroEditorWindow(tk.Toplevel):
         self.text.edit_reset()
         self.text.edit_modified(False)
 
+    def name_taken(self):
+        return safe_macro_filename(self.v_name.get().strip()).lower() in self.builtin_names
+
+    def paint_name(self, t):
+        """Name box colours, t = 0 (normal) .. 1 (needs a new name)."""
+        edge = mix_color(App.BORDER, "#f87171", t)
+        self.name_entry.configure(highlightbackground=edge,
+                                  highlightcolor=mix_color(App.ACCENT, "#f87171", t),
+                                  bg=mix_color(App.LOGBG, "#f87171", 0.10 * t))
+
+    def flag_name(self, step=1):
+        self.name_warn.configure(text="Choose a new name to save a copy")
+        steps = 8 if settings.get("animations") else 1
+        self.paint_name(min(1.0, step / steps))
+        if step < steps:
+            self.name_fade = self.after(22, lambda: self.flag_name(step + 1))
+
+    def flicker_name(self, ms=0):
+        """No name yet: two soft red pulses, then the box stays red until something is typed."""
+        self.name_warn.configure(text="Give the macro a name")
+        total = 900
+        if not settings.get("animations") or ms >= total:
+            self.paint_name(1.0)
+            return
+        # three swells of 300 ms: the first two fade away again, the last one stays
+        wave = (1 - math.cos(math.pi * (ms % 300) / 150)) / 2 if ms < 600 else \
+            math.sin(math.pi / 2 * (ms - 600) / 300)
+        self.paint_name(wave)
+        self.name_fade = self.after(16, lambda: self.flicker_name(ms + 16))
+
+    def check_name(self):
+        """Typing a new name clears the red box."""
+        if self.name_warn.cget("text") and not self.name_taken():
+            if self.name_fade:
+                self.after_cancel(self.name_fade)
+            self.name_warn.configure(text="")
+            self.paint_name(0.0)
+
     def build_text(self):
         name = self.v_name.get().strip()
         lines = []
@@ -14456,6 +15676,17 @@ class MacroEditorWindow(tk.Toplevel):
         name, text = self.build_text()
         if not name:
             self.say("Give the macro a name first.", error=True)
+            if self.name_fade:
+                self.after_cancel(self.name_fade)
+            self.flicker_name()
+            self.name_entry.focus_set()
+            return
+        if self.name_taken():
+            if self.name_fade:
+                self.after_cancel(self.name_fade)
+            self.flag_name()
+            self.name_entry.focus_set()
+            self.name_entry.select_range(0, "end")
             return
         _meta, _prog, errors = parse_macro(text)
         if errors:
@@ -14483,6 +15714,11 @@ class MacroEditorWindow(tk.Toplevel):
                 if os.path.isfile(old) and not os.path.samefile(old, path):
                     os.remove(old)
                 move_pack(old, path)
+            if self.builtin:        # bring its guide and pictures along
+                source = pack_dir(self.builtin)
+                if os.path.isdir(source):
+                    shutil.copytree(source, os.path.splitext(path)[0], dirs_exist_ok=True)
+                self.builtin, self.builtin_names = None, set()
             self.orig_file, self.key = fname, CUSTOM_PREFIX + fname     # it exists from here on
             _pack["ui"] = pack_dir(self.key)
             self.save_guide(pack_dir(self.key))
@@ -14608,10 +15844,10 @@ class MacroEditorWindow(tk.Toplevel):
         ind.attributes("-topmost", True)
         ind.configure(bg="#111111", highlightthickness=1, highlightbackground="#ef4444")
         self.ind_label = tk.Label(ind, text="", font=(App.FONT, 11, "bold"), fg="#ffffff",
-                                  bg="#111111", padx=14, pady=8)
+                                  bg="#111111", padx=S(14), pady=S(8))
         self.ind_label.pack(side="left")
         stop = tk.Label(ind, text="Stop", font=(App.FONT, 10, "bold"), fg="#ffffff", bg="#ef4444",
-                        padx=12, pady=8, cursor="hand2")
+                        padx=S(12), pady=S(8), cursor="hand2")
         stop.pack(side="left")
         stop.bind("<Button-1>", lambda _e: setattr(self.rec, "stop_requested", True))
         self.ind_label.configure(text="Recording starts in 3 ... switch to the game")
@@ -14712,10 +15948,12 @@ class _MacroBlockRow:
         "discord": "discord", "discordshot": "discord", "discordembed": "discord",
         "log": "output", "status": "output", "_comment": "output",
         "stop": "function", "rec": "recording", "_recimport": "recording",
-        "_raw": "other", "step": "logic", "action": "output", "loot": "output",
+        "_raw": "other", "step": "logic", "waitgone": "timing", "discordgraph": "discord",
+        "schedule": "loop", "addrun": "function", "adderror": "function", "resettime": "function",
+        "runsname": "function", "errorsname": "function", "action": "output", "loot": "output",
     }
     RAIL = {"initial": "#60a5fa", "step": "#facc15", "if": "#c084fc", "repeat": "#2dd4bf", "together": "#fb923c",
-            "listen": "#f472b6"}      # the coloured line left of a container's insides
+            "listen": "#f472b6", "schedule": "#2dd4bf"}      # the coloured line left of a container's insides
     DIM = "#5b6478"
 
     def __init__(self, editor, cmd, values=None, note="", enabled=True):
@@ -14769,12 +16007,12 @@ class _MacroBlockRow:
         self.outer = tk.Frame(editor._block_inner, bg=App.BG)
         self.frame = tk.Frame(self.outer, bg=bg, highlightthickness=1,
                               highlightbackground=App.BORDER)
-        self.frame.pack(side="left", fill="x", expand=True, pady=3)
-        tk.Frame(self.frame, bg=accent, width=4).pack(side="left", fill="y")
+        self.frame.pack(side="left", fill="x", expand=True, pady=S(3))
+        tk.Frame(self.frame, bg=accent, width=S(4)).pack(side="left", fill="y")
 
         # drag handle (the else / end caps are not draggable)
-        hw = tk.Frame(self.frame, bg=bg, width=22)
-        hw.pack(side="left", fill="y", padx=(6, 0))
+        hw = tk.Frame(self.frame, bg=bg, width=S(22))
+        hw.pack(side="left", fill="y", padx=(S(6), 0))
         self._handle = None
         if not cap:
             self._handle = block_icon(hw, "grip", 16, "#4b5563", bg)
@@ -14785,14 +16023,14 @@ class _MacroBlockRow:
             self._handle.bind("<ButtonRelease-1>", lambda e: editor._drag_end(self, e))
 
         badge = tk.Frame(self.frame, bg=accent)
-        badge.pack(side="left", padx=(8, 12), pady=4 if slim else 10)
+        badge.pack(side="left", padx=(S(8), S(12)), pady=4 if slim else 10)
         self._badge = badge
         self._icon = block_icon(badge, cmd, 14 if slim else 26, bg, accent)
         self._icon.pack(padx=3 if slim else 7, pady=3 if slim else 7)
 
         # right side: a chevron; the tool icons appear under the mouse / on the selected card
         right = tk.Frame(self.frame, bg=bg)
-        right.pack(side="right", fill="y", padx=(4, 10))
+        right.pack(side="right", fill="y", padx=(S(4), S(10)))
         self._arrow = block_icon(right, "chev_right", 16, self.DIM, bg)
         self._actions = actions = tk.Frame(right, bg=bg)
         if not slim:
@@ -14800,17 +16038,17 @@ class _MacroBlockRow:
         if cmd in BLOCK_SIMPLE_OFFABLE:
             self._eye = block_icon(actions, "eye_off", 18, self.DIM, bg)
             self._eye.configure(cursor="hand2")
-            self._eye.pack(side="left", padx=3)
+            self._eye.pack(side="left", padx=S(3))
             self._eye.bind("<Button-1>", lambda _e: self.enabled.set(not self.enabled.get()))
         if not cap:
             for name, tip_cmd in (("copy", lambda: editor._duplicate(self)),
                                   ("chev_up", lambda: editor._move(self, -1)),
                                   ("chev_down", lambda: editor._move(self, 1))):
                 block_icon_button(actions, name, 18, self.DIM, App.TEXT, bg, tip_cmd).pack(
-                    side="left", padx=3)
+                    side="left", padx=S(3))
         if cmd != "end":
             block_icon_button(actions, "trash", 18, self.DIM, "#f87171", bg,
-                              lambda: editor._remove_block(self)).pack(side="left", padx=3)
+                              lambda: editor._remove_block(self)).pack(side="left", padx=S(3))
 
         # thumbnails of the pictures this block looks for (Click picture / If / Listener / Add loot;
         # a Step only holds other blocks, so it has none)
@@ -14826,7 +16064,7 @@ class _MacroBlockRow:
         if cmd in BLOCK_OPENERS:
             self._chev = block_icon(top_line, "chev_down", 16, self.DIM, bg)
             self._chev.configure(cursor="hand2")
-            self._chev.pack(side="left", padx=(0, 6))
+            self._chev.pack(side="left", padx=(0, S(6)))
             self._chev.bind("<Enter>", lambda _e: self._draw_chev(True))
             self._chev.bind("<Leave>", lambda _e: self._draw_chev(False))
             self._chev.bind("<Button-1>", lambda _e: editor._toggle_collapse(self))
@@ -14834,19 +16072,19 @@ class _MacroBlockRow:
                                   fg=accent if slim else App.TEXT, bg=bg)
         self.title_lbl.pack(side="left")
         self.span_lbl = tk.Label(top_line, text="", font=(App.FONT, 8), fg=App.SUB, bg=bg)
-        self.span_lbl.pack(side="left", padx=(8, 0))
+        self.span_lbl.pack(side="left", padx=(S(8), 0))
         self.else_btn = None
         if cmd == "if":
             self.else_btn = self._pill(top_line, "+ Else", lambda: editor._add_else(self))
         if cmd == "together":
             self.lane_btn = self._pill(top_line, "+ Add lane", lambda: editor._add_lane(self))
-            self.lane_btn.pack(side="left", padx=(8, 0))
+            self.lane_btn.pack(side="left", padx=(S(8), 0))
         self.sum_lbl = tk.Label(col, text=self.summary(), font=(App.FONT, 9), fg="#9aa4ba", bg=bg,
                                 anchor="w")
         if not slim:
-            self.sum_lbl.pack(fill="x", pady=(2, 0))
+            self.sum_lbl.pack(fill="x", pady=(S(2), 0))
         self.note_lbl = tk.Label(col, text="", font=(App.FONT, 8), fg=App.SUB, bg=bg, anchor="w",
-                                 justify="left", wraplength=500)
+                                 justify="left", wraplength=S(500))
 
         for w in (self.frame, hw, badge, self._icon, right, self._arrow, actions, col, top_line,
                   self.title_lbl, self.span_lbl, self.sum_lbl, self.note_lbl):
@@ -14890,16 +16128,16 @@ class _MacroBlockRow:
                 if img is None:
                     continue
                 self._thumb_imgs.append(img)
-                lab = tk.Label(self._thumb_box, image=img, bg=App.LOGBG, bd=0, padx=2, pady=2,
+                lab = tk.Label(self._thumb_box, image=img, bg=App.LOGBG, bd=0, padx=S(2), pady=S(2),
                                highlightthickness=1, highlightbackground=App.BORDER)
-                lab.pack(side="left", padx=(4, 0))
+                lab.pack(side="left", padx=(S(4), 0))
                 lab.bind("<Button-1>", self._on_click, add="+")
             more = len(names) - self.THUMB_MAX
             if more > 0 and self._thumb_imgs:
                 tk.Label(self._thumb_box, text=f"+{more}", font=(App.FONT, 8, "bold"), fg=App.SUB,
-                         bg=self._bg).pack(side="left", padx=(6, 0))
+                         bg=self._bg).pack(side="left", padx=(S(6), 0))
             if self._thumb_imgs:
-                self._thumb_box.pack(side="right", padx=(4, 6), before=self._col)
+                self._thumb_box.pack(side="right", padx=(S(4), S(6)), before=self._col)
             else:
                 self._thumb_box.pack_forget()
         except tk.TclError:
@@ -14967,6 +16205,13 @@ class _MacroBlockRow:
             text = "ends with the first lane" if g("mode") == "main" else "ends when all lanes finish"
         elif cmd == "also":
             text = f"starts after {g('secs') or '0'} s"
+        elif cmd == "schedule":
+            what = "on the clock" if g("mode") == "interval" else "of run time"
+            text = f"every {g('hours') or '1'} h, {what}"
+        elif cmd == "waitgone":
+            text = g("img")
+        elif cmd == "discordgraph":
+            text = g("msg") or "Stats report"
         elif cmd == "discordembed":
             spec = self.embed_spec()
             text = spec.get("title") or spec.get("description") or "embed design"
@@ -14987,13 +16232,13 @@ class _MacroBlockRow:
     def build_inspector(self, parent):
         before = {k: set(map(str, v.trace_info())) for k, v in self.vars.items()}
         self.fields = tk.Frame(parent, bg=App.CARD)
-        self.fields.pack(fill="x", padx=14, pady=(12, 0))
+        self.fields.pack(fill="x", padx=S(14), pady=(S(12), 0))
         self.extra = tk.Frame(parent, bg=App.CARD)
-        self.extra.pack(fill="x", padx=14)
+        self.extra.pack(fill="x", padx=S(14))
         self._build_fields(App.CARD, self._accent)
         self.panel_note = tk.Label(parent, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.CARD,
-                                   anchor="w", justify="left", wraplength=300)
-        self.panel_note.pack(fill="x", padx=14, pady=(8, 12))
+                                   anchor="w", justify="left", wraplength=S(300))
+        self.panel_note.pack(fill="x", padx=S(14), pady=(S(8), S(12)))
         self._added_traces = [(self.vars[k], t) for k, v in self.vars.items()
                               for t in v.trace_info() if str(t) not in before[k]]
         self.set_timeline(self.timeline)
@@ -15014,7 +16259,7 @@ class _MacroBlockRow:
     # ---------- building ----------
     def _pill(self, parent, text, command):
         lbl = tk.Label(parent, text=text, font=(App.FONT, 8, "bold"), fg=App.ACCENT_TEXT,
-                       bg=App.ACCENT_BG, padx=9, pady=2, cursor="hand2")
+                       bg=App.ACCENT_BG, padx=S(9), pady=S(2), cursor="hand2")
         lbl.bind("<Button-1>", lambda _e: command())
         lbl.bind("<Enter>", lambda _e: lbl.configure(bg=App.ACCENT_BG_HOVER))
         lbl.bind("<Leave>", lambda _e: lbl.configure(bg=App.ACCENT_BG))
@@ -15033,7 +16278,7 @@ class _MacroBlockRow:
         One logical line: Enter does nothing, pasted line breaks become spaces."""
         t = tk.Text(parent, wrap="word", height=1, width=10, undo=False, takefocus=1,
                     font=(App.FONT, 10, "italic" if italic else "normal"), bg=App.LOGBG,
-                    fg=tone or App.TEXT, insertbackground=App.TEXT, relief="flat", padx=8, pady=5,
+                    fg=tone or App.TEXT, insertbackground=App.TEXT, relief="flat", padx=S(8), pady=S(5),
                     highlightthickness=1, highlightbackground=App.BORDER,
                     highlightcolor=self._accent)
         t.insert("1.0", var.get())
@@ -15072,7 +16317,7 @@ class _MacroBlockRow:
 
     def _toggle_pill(self, parent, var, text):
         """An on / off pill that keeps '1' (on) or '' (off) in var."""
-        lbl = tk.Label(parent, text=text, font=(App.FONT, 9, "bold"), padx=10, pady=5,
+        lbl = tk.Label(parent, text=text, font=(App.FONT, 9, "bold"), padx=S(10), pady=S(5),
                        cursor="hand2")
 
         def paint(*_a):
@@ -15118,8 +16363,8 @@ class _MacroBlockRow:
                     pass
 
         def make(val, text):
-            lbl = tk.Label(f, text=text, font=(App.FONT, 9, "bold"), padx=10, pady=5, cursor="hand2")
-            lbl.pack(side="top", fill="x", pady=(0, 4))
+            lbl = tk.Label(f, text=text, font=(App.FONT, 9, "bold"), padx=S(10), pady=S(5), cursor="hand2")
+            lbl.pack(side="top", fill="x", pady=(0, S(4)))
             labels[val] = lbl
 
             def click(_e=None):
@@ -15143,7 +16388,7 @@ class _MacroBlockRow:
         if cmd == "listen":
             self.builder = ConditionBuilder(self.fields, self.vars["cond"], ed, accent, bg,
                                             on_change=self._changed, on_focus=focus)
-            self.builder.pack(side="top", anchor="w", pady=(0, 6))
+            self.builder.pack(side="top", anchor="w", pady=(0, S(6)))
         rich = cmd == "discordembed" and bool(self.vars["json"].get())
         if rich:
             self._build_embed_preview(bg)
@@ -15158,7 +16403,17 @@ class _MacroBlockRow:
             box = tk.Frame(pair if key in ("x", "y", "dx", "dy") else self.fields, bg=bg)
             tk.Label(box, text=caption, font=(App.FONT, 8), fg=App.SUB, bg=bg, anchor="w").pack(
                 fill="x")
-            if kind in ("key", "dir"):
+            if (cmd, key) in BLOCK_PRESETS:
+                dd = FieldDropdown(box, var, BLOCK_PRESETS[cmd, key], ed, accent,
+                                   width=min(width, 20), editable=True, on_focus=focus)
+                dd.pack(anchor="w")
+                w = dd.field
+            elif kind == "sched":
+                dd = FieldDropdown(box, var, ("interval", "clock"), ed, accent, width=width,
+                                   editable=False, notes=SCHEDULE_NOTES, on_focus=focus)
+                dd.pack(anchor="w")
+                w = dd
+            elif kind in ("key", "dir"):
                 dd = FieldDropdown(
                     box, var, BLOCK_KEY_CHOICES if kind == "key" else ("left", "right", "a", "d"),
                     ed, accent, width=width, editable=True,
@@ -15202,18 +16457,18 @@ class _MacroBlockRow:
                 w.pack(fill="x")
             else:
                 w = self._entry(box, var, width, True)
-                w.pack(anchor="w", ipady=4)
+                w.pack(anchor="w", ipady=S(4))
             if self.first_input is None and cmd != "listen":
                 self.first_input = w
             if key in ("x", "y", "dx", "dy"):
-                box.pack(side="left", anchor="n", padx=(0, 10), pady=(0, 10))
+                box.pack(side="left", anchor="n", padx=(0, S(10)), pady=(0, S(10)))
             else:
-                box.pack(side="top", fill="x", pady=(0, 10))
+                box.pack(side="top", fill="x", pady=(0, S(10)))
         buttons = tk.Frame(self.fields, bg=bg)
         buttons.pack(side="top", fill="x")
         if cmd == "discordembed":
             self._pill(buttons, "Edit design" if rich else "Open builder",
-                       self._open_builder).pack(side="left", padx=(0, 6))
+                       self._open_builder).pack(side="left", padx=(0, S(6)))
         if cmd in ("discord", "discordshot", "discordembed"):
             self._pill(buttons, "Send test", self._send_test).pack(side="left")
         if cmd in ("click", "move", "spamclick"):
@@ -15222,10 +16477,10 @@ class _MacroBlockRow:
             self._pill(buttons, "Convert to blocks", self._convert_rec).pack(side="left")
         if cmd == "also":
             self._pill(buttons, "With the lane above",
-                       lambda: self.vars["secs"].set("0")).pack(side="left", padx=(0, 6))
+                       lambda: self.vars["secs"].set("0")).pack(side="left", padx=(0, S(6)))
             self._pill(buttons, "After the lane above", self._start_after_above).pack(side="left")
         if cmd == "together":
-            self.tl = tk.Canvas(self.extra, height=40, bg=bg, highlightthickness=0, bd=0)
+            self.tl = ScaledCanvas(self.extra, height=40, bg=bg, highlightthickness=0, bd=0)
             self.tl.bind("<Configure>", lambda _e: self._redraw_timeline())
 
     # ---------- embeds ----------
@@ -15247,10 +16502,10 @@ class _MacroBlockRow:
         except MacroSyntaxError:
             colour = "#3b82f6"
         box = tk.Frame(self.fields, bg="#2b2d31")
-        box.pack(side="top", anchor="w", fill="x", pady=(0, 6))
-        tk.Frame(box, bg=colour, width=4).pack(side="left", fill="y")
+        box.pack(side="top", anchor="w", fill="x", pady=(0, S(6)))
+        tk.Frame(box, bg=colour, width=S(4)).pack(side="left", fill="y")
         col = tk.Frame(box, bg="#2b2d31")
-        col.pack(side="left", fill="x", expand=True, padx=10, pady=6)
+        col.pack(side="left", fill="x", expand=True, padx=S(10), pady=S(6))
         title = spec.get("title") or spec.get("author") or "Embed"
         extras = [f"{len(spec.get('fields', []))} field(s)"] if spec.get("fields") else []
         extras += [k for k in ("thumbnail", "image", "screenshot", "footer") if spec.get(k)]
@@ -15260,7 +16515,7 @@ class _MacroBlockRow:
             if text:
                 lbl = tk.Label(col, text=text, fg=fg, bg="#2b2d31", font=font, anchor="w", justify="left")
                 lbl.pack(fill="x")
-                lbl.configure(wraplength=260)
+                lbl.configure(wraplength=S(260))
                 lbl.bind("<Button-1>", lambda _e: self._open_builder())
 
     def _open_builder(self):
@@ -15310,7 +16565,7 @@ class _MacroBlockRow:
         try:
             if info and info["lanes"]:
                 if not self._tl_shown:
-                    self.tl.pack(fill="x", pady=(8, 0))
+                    self.tl.pack(fill="x", pady=(S(8), 0))
                     self._tl_shown = True
                 self._redraw_timeline()
             elif self._tl_shown:
@@ -15403,13 +16658,13 @@ class _MacroBlockRow:
             w.destroy()
         self._rail_widgets = []
         for c in colors:
-            sp = tk.Frame(self.outer, bg=App.BG, width=22)
-            rl = tk.Frame(self.outer, bg=mix_color(c, App.BG, 0.35), width=3)
+            sp = tk.Frame(self.outer, bg=App.BG, width=S(22))
+            rl = tk.Frame(self.outer, bg=mix_color(c, App.BG, 0.35), width=S(3))
             for w in (sp, rl):
                 w.pack(side="left", fill="y", before=self.frame)
                 self._rail_widgets.append(w)
         if colors:
-            gap = tk.Frame(self.outer, bg=App.BG, width=12)
+            gap = tk.Frame(self.outer, bg=App.BG, width=S(12))
             gap.pack(side="left", fill="y", before=self.frame)
             self._rail_widgets.append(gap)
         self.rail_colors = colors
@@ -15425,7 +16680,7 @@ class _MacroBlockRow:
             if self.cmd == "if" and self.else_btn is not None:
                 want = not self.has_else
                 if want and not self._else_shown:
-                    self.else_btn.pack(side="left", padx=(6, 0))
+                    self.else_btn.pack(side="left", padx=(S(6), 0))
                     self._else_shown = True
                 elif not want and self._else_shown:
                     self.else_btn.pack_forget()
@@ -15525,7 +16780,7 @@ class _MacroBlockRow:
     def pictures(self):
         """The picture file names this card looks for."""
         v = self.values()
-        if self.cmd in ("imgclick", "loot"):
+        if self.cmd in ("imgclick", "loot", "waitgone"):
             n = normalize_image_name(v.get("img", "").strip())
             return [n] if n else []
         if self.cmd in ("if", "listen"):
@@ -15632,6 +16887,11 @@ class _MacroBlockRow:
                     raise MacroSyntaxError("Give this step a name.")
             elif cmd == "initial":
                 pass
+            elif cmd == "schedule":
+                if len(words) < 2 or words[1].lower() not in ("interval", "clock"):
+                    raise MacroSyntaxError("Choose interval or clock.")
+                if len(words) > 2:
+                    _macro_num(words[2], "hours", 0.01, 24)
             elif cmd == "repeat":
                 t = str(v.get("times", "")).strip()
                 if t:
@@ -15658,7 +16918,7 @@ class _MacroBlockRow:
             if text and level in ("error", "warn"):
                 self.note_lbl.configure(text=text, fg=colour)
                 if not self._note_shown:
-                    self.note_lbl.pack(fill="x", pady=(4, 0))
+                    self.note_lbl.pack(fill="x", pady=(S(4), 0))
                     self._note_shown = True
             elif self._note_shown:
                 self.note_lbl.pack_forget()
@@ -15795,13 +17055,13 @@ class MarkdownView:
         """kind 'h1': thick accent bar under a # title. 'h2': double ridge line above a ## section."""
         t = self.text
         if kind == "h1":
-            box = tk.Frame(t, height=3, bg=App.ACCENT)
+            box = tk.Frame(t, height=S(3), bg=App.ACCENT)
         else:
-            box = tk.Frame(t, height=5, bg=App.CARD)
+            box = tk.Frame(t, height=S(5), bg=App.CARD)
             box.pack_propagate(False)
-            tk.Frame(box, height=1, bg=App.BORDER).pack(side="top", fill="x")
-            tk.Frame(box, height=1, bg=App.CARD).pack(side="top", fill="x")
-            tk.Frame(box, height=2, bg=App.BORDER).pack(side="top", fill="x")
+            tk.Frame(box, height=S(1), bg=App.BORDER).pack(side="top", fill="x")
+            tk.Frame(box, height=S(1), bg=App.CARD).pack(side="top", fill="x")
+            tk.Frame(box, height=S(2), bg=App.BORDER).pack(side="top", fill="x")
         box.configure(width=max(40, t.winfo_width() - 40))
         self.dividers.append(box)
         t.window_create("end", window=box, align="center")
@@ -15895,17 +17155,17 @@ class MarkdownView:
                     font = (font[0], font[1], "underline")
                 lab = tk.Label(frame, text=plain(cell), font=font, fg=fg, bg=bg, wraplength=wrap[c],
                                justify={"l": "left", "c": "center", "r": "right"}[aligns[c]],
-                               anchor=anchor[aligns[c]], padx=8, pady=4)
+                               anchor=anchor[aligns[c]], padx=S(8), pady=S(4))
                 if link:
                     url = link.group(2)
                     lab.configure(cursor="hand2")
                     lab.bind("<Button-1>", lambda _e, u=url: webbrowser.open(u))
-                lab.grid(row=r, column=c, sticky="nsew", padx=(1 if c == 0 else 0, 1),
-                         pady=(1 if r == 0 else 0, 1))
+                lab.grid(row=r, column=c, sticky="nsew", padx=(1 if c == 0 else 0, S(1)),
+                         pady=(1 if r == 0 else 0, S(1)))
         for c in range(ncols):
             frame.grid_columnconfigure(c, weight=weights[c])
         self.tables.append(frame)
-        t.window_create("end", window=frame, padx=0, pady=6)
+        t.window_create("end", window=frame, padx=0, pady=S(6))
         t.insert("end", "\n")
 
     def render(self, md):
@@ -15963,7 +17223,7 @@ class MarkdownView:
                     t.insert("end", f"[picture not found: {src}]\n", "dim")
                 else:
                     self.photos.append(photo)
-                    t.image_create("end", image=photo, padx=0, pady=6)
+                    t.image_create("end", image=photo, padx=0, pady=S(6))
                     t.insert("end", "\n")
                 continue
             m = re.match(r"(#{1,3})\s+(.*)", stripped)
@@ -16041,13 +17301,13 @@ class TabButton(tk.Frame):
         self.body = tk.Frame(self, bg=self.base)
         self.body.pack(side="top", fill="both", expand=True)
         self.row = tk.Frame(self.body, bg=self.base)
-        self.row.pack(expand=True, padx=16, pady=8)
+        self.row.pack(expand=True, padx=S(16), pady=S(8))
         self.cv = block_icon(self.row, icon, 18, App.SUB, self.base)
         self.cv.pack(side="left")
         self.lbl = tk.Label(self.row, text=text, font=(App.FONT, 10, "bold"), bg=self.base,
-                            fg=App.SUB, padx=7)
+                            fg=App.SUB, padx=S(7))
         self.lbl.pack(side="left")
-        self.line = tk.Frame(self, bg=self.base, height=3)
+        self.line = tk.Frame(self, bg=self.base, height=S(3))
         self.line.pack(side="bottom", fill="x")
         for w in (self, self.body, self.row, self.cv, self.lbl):
             w.configure(cursor="hand2")
@@ -16099,14 +17359,14 @@ class GuideWindow(MarkdownView, tk.Toplevel):
         self.configure(bg=App.BG)
         self.transient(self.owner)
         self.attributes("-topmost", True)
-        self.minsize(460, 400)
+        self.minsize(S(460), S(400))
         self.protocol("WM_DELETE_WINDOW", lambda: fade_close(self))
 
         wrap = tk.Frame(self, bg=App.CARD, highlightbackground=App.BORDER,
                         highlightthickness=App.CARD_BW)
-        wrap.pack(side="top", fill="both", expand=True, padx=18, pady=16)
+        wrap.pack(side="top", fill="both", expand=True, padx=S(18), pady=S(16))
         self.text = tk.Text(wrap, bg=App.CARD, fg=App.TEXT, font=(App.FONT, 10), wrap="word",
-                            relief="flat", bd=0, padx=16, pady=12, cursor="arrow",
+                            relief="flat", bd=0, padx=S(16), pady=S(12), cursor="arrow",
                             highlightthickness=0, spacing1=2, spacing3=2)
         scroll = ttk.Scrollbar(wrap, orient="vertical", command=self.text.yview)
         self.text.configure(yscrollcommand=scroll.set)
@@ -16117,7 +17377,7 @@ class GuideWindow(MarkdownView, tk.Toplevel):
         self.text.bind("<Key>", lambda e: "break" if e.state & 4 == 0 else None)   # read-only
         self.bind("<MouseWheel>", lambda e: self.text.yview_scroll(-1 if e.delta > 0 else 1, "units"))
 
-        self.geometry(geo or f"560x640+{settings_win.winfo_x() + 40}+{settings_win.winfo_y() + 40}")
+        self.geometry(geo or f"{S(560)}x{S(640)}+{settings_win.winfo_x() + 40}+{settings_win.winfo_y() + 40}")
         remember_window(self, "help" if family.endswith(" help") else "guide")
         self.load()
         style_title_bar(self, App.BG)
@@ -16181,7 +17441,7 @@ class HelpWindow(GuideWindow):
     def __init__(self, settings_win, family, owner, geo=None):
         super().__init__(settings_win, family, owner, geo)
         bar = tk.Frame(self, bg=App.BG)
-        bar.pack(side="top", fill="x", padx=18, pady=(14, 0), before=self.text.master)
+        bar.pack(side="top", fill="x", padx=S(18), pady=(S(14), 0), before=self.text.master)
         self.tab_btns = {}
         for i, (fam, label, icon) in enumerate(self.TABS):
             bar.columnconfigure(i, weight=1, uniform="helptab")        # both tabs share the width
@@ -16209,7 +17469,7 @@ class GuidePreview(MarkdownView, tk.Frame):
         self.folders = folders      # () -> folders that can hold its pictures, first match wins
         self.folder = None
         self.text = tk.Text(self, bg=App.CARD, fg=App.TEXT, font=(App.FONT, 10), wrap="word",
-                            relief="flat", bd=0, padx=16, pady=12, cursor="arrow", width=1,
+                            relief="flat", bd=0, padx=S(16), pady=S(12), cursor="arrow", width=1,
                             highlightthickness=0, spacing1=2, spacing3=2)
         scroll = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
         self.text.configure(yscrollcommand=scroll.set)
@@ -16419,7 +17679,7 @@ def asset_test_scan(screen, entries, scale):
     return out
 
 
-class ConfSlider(tk.Canvas):
+class ConfSlider(ScaledCanvas):
     """A slim slider for a picture's confidence (IMAGE_CONF_MIN .. IMAGE_CONF_MAX, steps of 0.01).
     A small tick marks the default. Drag it; on_change(v) fires while dragging, on_release(v)
     when the mouse is let go. Double-click puts it back on the default (when it has one)."""
@@ -16518,35 +17778,35 @@ class ImageEditorWindow(tk.Toplevel):
         self.configure(bg=App.BG)
         self.transient(asset_win)
         self.attributes("-topmost", True)
-        self.minsize(520, 420)
+        self.minsize(S(520), S(420))
         sw = asset_win.sw
 
         bottom = tk.Frame(self, bg=App.BG)
-        bottom.pack(side="bottom", fill="x", padx=18, pady=(8, 14))
+        bottom.pack(side="bottom", fill="x", padx=S(18), pady=(S(8), S(14)))
         sw.flat_button(bottom, "Save", self.save).pack(side="right")
-        sw.flat_button(bottom, "Cancel", self.close).pack(side="right", padx=(0, 8))
+        sw.flat_button(bottom, "Cancel", self.close).pack(side="right", padx=(0, S(8)))
         self.info = tk.Label(bottom, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
                              anchor="w")
-        self.info.pack(side="left", padx=(0, 10))
+        self.info.pack(side="left", padx=(0, S(10)))
         sw.flat_button(bottom, "Open", self.open_file).pack(side="left")   # after the size text
 
         tk.Label(self, text=f"Edit: {label}", font=(App.FONT, 11, "bold"), fg=App.TEXT,
-                 bg=App.BG, anchor="w").pack(side="top", fill="x", padx=18, pady=(14, 0))
+                 bg=App.BG, anchor="w").pack(side="top", fill="x", padx=S(18), pady=(S(14), 0))
         tk.Label(self, text="Drag on the picture to select an area, then press Crop. Open = pick a "
                             "picture file to use instead. "
                             + ("This is a built-in picture: Save makes your own copy of it "
                                "in asset_override." if from_builtin else
                                "Save puts your picture in asset_override."),
                  font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w", justify="left",
-                 wraplength=640).pack(side="top", fill="x", padx=18, pady=(0, 8))
+                 wraplength=S(640)).pack(side="top", fill="x", padx=S(18), pady=(0, S(8)))
         tools = tk.Frame(self, bg=App.BG)
-        tools.pack(side="top", fill="x", padx=18, pady=(0, 8))
+        tools.pack(side="top", fill="x", padx=S(18), pady=(0, S(8)))
         for text, cmd in (("Crop", self.crop), ("Undo", self.undo), ("Reset", self.reset_all)):
-            sw.flat_button(tools, text, cmd).pack(side="left", padx=(0, 6))
+            sw.flat_button(tools, text, cmd).pack(side="left", padx=(0, S(6)))
 
         self.canvas = tk.Canvas(self, bg=App.LOGBG, highlightthickness=1,
                                 highlightbackground=App.BORDER, bd=0, cursor="crosshair")
-        self.canvas.pack(side="top", fill="both", expand=True, padx=18, pady=(0, 4))
+        self.canvas.pack(side="top", fill="both", expand=True, padx=S(18), pady=(0, S(4)))
         self.canvas.bind("<Configure>", lambda _e: self.redraw())
         self.canvas.bind("<Button-1>", self._press)
         self.canvas.bind("<B1-Motion>", self._motion)
@@ -16557,7 +17817,7 @@ class ImageEditorWindow(tk.Toplevel):
 
         self.update_idletasks()
         x, y = asset_win.winfo_x() + 40, asset_win.winfo_y() + 40
-        self.geometry(f"720x580+{x}+{y}")
+        self.geometry(f"{S(720)}x{S(580)}+{x}+{y}")
         remember_window(self, "picture_editor")
         style_title_bar(self, App.BG)
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -16779,53 +18039,53 @@ class AssetOverrideWindow(tk.Toplevel):
         self.configure(bg=App.BG)
         self.transient(settings_win)
         self.attributes("-topmost", True)
-        self.minsize(560, 360)
+        self.minsize(S(560), S(360))
 
         # bottom bar first, so it always stays visible
         bottom = tk.Frame(self, bg=App.BG)
-        bottom.pack(side="bottom", fill="x", padx=18, pady=(8, 14))
+        bottom.pack(side="bottom", fill="x", padx=S(18), pady=(S(8), S(14)))
         self.sw.flat_button(bottom, "Open folder", open_override_folder).pack(side="left")
         self.test_btn = self.sw.flat_button(bottom, "Test", self.toggle_test)
-        self.test_btn.pack(side="left", padx=(8, 0))
+        self.test_btn.pack(side="left", padx=(S(8), 0))
         self.note = tk.Label(bottom, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG,
-                             anchor="w", justify="left", wraplength=250)
-        self.note.pack(side="left", padx=(12, 0), fill="x", expand=True)
+                             anchor="w", justify="left", wraplength=S(250))
+        self.note.pack(side="left", padx=(S(12), 0), fill="x", expand=True)
 
         tk.Label(self, text="Pictures the macro looks for", font=(App.FONT, 11, "bold"),
-                 fg=App.TEXT, bg=App.BG, anchor="w").pack(side="top", fill="x", padx=18, pady=(14, 0))
+                 fg=App.TEXT, bg=App.BG, anchor="w").pack(side="top", fill="x", padx=S(18), pady=(S(14), 0))
         tk.Label(self, text="Change = edit the picture (crop it, or open a file to use instead).  "
                             "Paste = use the screenshot on your clipboard.",
                  font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w", justify="left",
-                 wraplength=580).pack(side="top", fill="x", padx=18, pady=(0, 8))
+                 wraplength=S(580)).pack(side="top", fill="x", padx=S(18), pady=(0, S(8)))
         # toggle: show the Confidence sliders (the values stay in use while they are hidden)
         trow = tk.Frame(self, bg=App.BG)
-        trow.pack(side="top", fill="x", padx=18, pady=(0, 8))
+        trow.pack(side="top", fill="x", padx=S(18), pady=(0, S(8)))
         self.v_show_conf = tk.BooleanVar(value=bool(settings.get("show_conf")))
         tsw = ToggleSwitch(trow, self.v_show_conf, self.on_show_conf, parent_bg=App.BG)
         tsw.pack(side="left")
         tlbl = tk.Label(trow, text="Show confidence sliders", font=(App.FONT, 10), fg=App.TEXT,
                         bg=App.BG, cursor="hand2")
-        tlbl.pack(side="left", padx=(10, 0))
+        tlbl.pack(side="left", padx=(S(10), 0))
         tlbl.bind("<Button-1>", tsw.flip)
         self._build_master()
 
         # one tab: the pictures your macros use
         self.tab = "Macros"
         tabs = tk.Frame(self, bg=App.BG)
-        tabs.pack(side="top", fill="x", padx=18, pady=(0, 8))
+        tabs.pack(side="top", fill="x", padx=S(18), pady=(0, S(8)))
         self.tabs_frame = tabs
         self._place_master()
         self.tab_btns = {}
         for name in ("Macros",):
-            lb = tk.Label(tabs, text=name, font=(App.FONT, 10, "bold"), padx=18, pady=5,
+            lb = tk.Label(tabs, text=name, font=(App.FONT, 10, "bold"), padx=S(18), pady=S(5),
                           cursor="hand2")
-            lb.pack(side="left", padx=(0, 6))
+            lb.pack(side="left", padx=(0, S(6)))
             lb.bind("<Button-1>", lambda _e, n=name: self.set_tab(n))
             self.tab_btns[name] = lb
         self._style_tabs()
 
         wrap = tk.Frame(self, bg=App.BG)
-        wrap.pack(side="top", fill="both", expand=True, padx=(18, 8))
+        wrap.pack(side="top", fill="both", expand=True, padx=(S(18), S(8)))
         self.canvas = tk.Canvas(wrap, bg=App.BG, highlightthickness=0, bd=0)
         self.scroll = ttk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.scroll.set)
@@ -16858,7 +18118,7 @@ class AssetOverrideWindow(tk.Toplevel):
                        highlightthickness=App.CARD_BW)
         self.master_box = box                 # packed by _place_master() while the toggle is on
         top = tk.Frame(box, bg=App.CARD)
-        top.pack(fill="x", padx=12, pady=(8, 0))
+        top.pack(fill="x", padx=S(12), pady=(S(8), 0))
         tk.Label(top, text="Confidence - all pictures", font=(App.FONT, 10, "bold"), fg=App.TEXT,
                  bg=App.CARD, anchor="w").pack(side="left")
         reset = tk.Label(top, text="Reset all", font=(App.FONT, 8), fg=App.SUB, bg=App.CARD,
@@ -16868,7 +18128,7 @@ class AssetOverrideWindow(tk.Toplevel):
         reset.bind("<Enter>", lambda _e: reset.configure(fg=App.TEXT))
         reset.bind("<Leave>", lambda _e: reset.configure(fg=App.SUB))
         row = tk.Frame(box, bg=App.CARD)
-        row.pack(fill="x", padx=12, pady=(2, 0))
+        row.pack(fill="x", padx=S(12), pady=(S(2), 0))
         self.master_val = tk.Label(row, text="", font=(App.FONT, 10, "bold"), fg=App.TEXT,
                                    bg=App.CARD, width=6, anchor="e")
         self.master_val.pack(side="right")
@@ -16880,14 +18140,14 @@ class AssetOverrideWindow(tk.Toplevel):
                            "easily. This one sets every picture to the same value; the tick on a "
                            "slider marks its default (double-click a slider to go back to it).",
                  font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, anchor="w", justify="left",
-                 wraplength=580).pack(fill="x", padx=12, pady=(0, 8))
+                 wraplength=S(580)).pack(fill="x", padx=S(12), pady=(0, S(8)))
         self._update_master_label()
 
     def _place_master(self):
         """Show / hide the all-pictures slider according to the toggle."""
         try:
             if settings.get("show_conf"):
-                self.master_box.pack(side="top", fill="x", padx=18, pady=(0, 8),
+                self.master_box.pack(side="top", fill="x", padx=S(18), pady=(0, S(8)),
                                      before=self.tabs_frame)
             else:
                 self.master_box.pack_forget()
@@ -16933,7 +18193,7 @@ class AssetOverrideWindow(tk.Toplevel):
         """The Confidence slider of one picture (under its row)."""
         default = image_conf_default(filename)
         conf = tk.Frame(parent, bg=App.CARD)
-        conf.pack(fill="x", padx=10, pady=(0, 8))
+        conf.pack(fill="x", padx=S(10), pady=(0, S(8)))
         tk.Label(conf, text="Confidence", font=(App.FONT, 8), fg=App.SUB,
                  bg=App.CARD).pack(side="left")
         back = tk.Label(conf, text="", font=(App.FONT, 10), fg=App.SUB, bg=App.CARD,
@@ -16954,7 +18214,7 @@ class AssetOverrideWindow(tk.Toplevel):
 
         slider = ConfSlider(conf, image_conf(filename), default, on_change=changed,
                             on_release=lambda _v: save_stats(), bg=App.CARD)
-        slider.pack(side="left", fill="x", expand=True, padx=8)
+        slider.pack(side="left", fill="x", expand=True, padx=S(8))
         upd(image_conf(filename))
         self.row_conf[filename] = (slider, upd)
 
@@ -17016,7 +18276,7 @@ class AssetOverrideWindow(tk.Toplevel):
                 tk.Label(self.inner, text="No macro pictures yet. Use 'find' / 'imgclick' in a custom "
                                           "macro, or press Add picture.", font=(App.FONT, 9),
                          fg=App.SUB, bg=App.BG, anchor="w", justify="left",
-                         wraplength=440).pack(fill="x", pady=(8, 0))
+                         wraplength=S(440)).pack(fill="x", pady=(S(8), 0))
         else:
             for label, filename in ASSET_LIST:
                 if label.startswith("Loot:") == (self.tab == "Loot"):
@@ -17027,16 +18287,16 @@ class AssetOverrideWindow(tk.Toplevel):
     def _macro_head(self):
         """Top of the Macros tab: what it is for + the buttons that add a new picture."""
         head = tk.Frame(self.inner, bg=App.BG)
-        head.pack(fill="x", pady=(0, 4))
+        head.pack(fill="x", pady=(0, S(4)))
         tk.Label(head, text="Pictures your custom macros look for (find / imgclick). They live in "
                             "asset_override: send them along with the .ymir file, and whoever "
                             "runs the macro sees them here.",
                  font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w", justify="left",
-                 wraplength=440).pack(fill="x", pady=(0, 6))
+                 wraplength=S(440)).pack(fill="x", pady=(0, S(6)))
         btns = tk.Frame(head, bg=App.BG)
         btns.pack(fill="x")
         self.sw.flat_button(btns, "Add picture", self.add_image).pack(side="left")
-        self.sw.flat_button(btns, "Paste as new", self.paste_new_image).pack(side="left", padx=(6, 0))
+        self.sw.flat_button(btns, "Paste as new", self.paste_new_image).pack(side="left", padx=(S(6), 0))
 
     def _row(self, label, filename, users=None):
         """users = None for the macro's own pictures; a list (maybe empty) of macro names for a row
@@ -17046,11 +18306,11 @@ class AssetOverrideWindow(tk.Toplevel):
         has_builtin = os.path.isfile(asset_path(filename))
         row = tk.Frame(self.inner, bg=App.CARD, highlightbackground=App.BORDER,
                        highlightthickness=App.CARD_BW)
-        row.pack(fill="x", pady=3)
+        row.pack(fill="x", pady=S(3))
         top = tk.Frame(row, bg=App.CARD)
         top.pack(fill="x")
         box = tk.Frame(top, bg=App.LOGBG, width=self.THUMB_W + 8, height=self.THUMB_H + 8)
-        box.pack(side="left", padx=8, pady=8)
+        box.pack(side="left", padx=S(8), pady=S(8))
         box.pack_propagate(False)
         if photo is not None:
             self.thumbs.append(photo)
@@ -17059,14 +18319,14 @@ class AssetOverrideWindow(tk.Toplevel):
             tk.Label(box, text="no picture", font=(App.FONT, 8), fg=App.SUB,
                      bg=App.LOGBG).pack(expand=True)
         info = tk.Frame(top, bg=App.CARD)
-        info.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        info.pack(side="left", fill="x", expand=True, padx=(0, S(6)))
         title = tk.Frame(info, bg=App.CARD)
         title.pack(fill="x")
         tk.Label(title, text=label, font=(App.FONT, 10), fg=App.TEXT, bg=App.CARD,
                  anchor="w").pack(side="left")
         if self.testing:                  # the live "Seen / Not seen" light, only while Test is on
             ind = tk.Label(title, text="", font=(App.FONT, 8, "bold"), bg=App.CARD, anchor="w")
-            ind.pack(side="left", padx=(10, 0))
+            ind.pack(side="left", padx=(S(10), 0))
             self.indicators[filename] = ind
             self._paint(filename, ind)
         if in_macro_tab:
@@ -17075,25 +18335,25 @@ class AssetOverrideWindow(tk.Toplevel):
             if users:
                 state_txt += "  -  used by: " + ", ".join(users)
             bad = not custom and not has_builtin
-            tk.Label(info, text=state_txt, font=(App.FONT, 8), wraplength=230, justify="left",
+            tk.Label(info, text=state_txt, font=(App.FONT, 8), wraplength=S(230), justify="left",
                      fg="#f87171" if bad else App.ACCENT if custom else App.SUB,
                      bg=App.CARD, anchor="w").pack(fill="x")
         else:
             tk.Label(info, text="Your picture" if custom else "Built-in", font=(App.FONT, 8),
                      fg=App.ACCENT if custom else App.SUB, bg=App.CARD, anchor="w").pack(fill="x")
         btns = tk.Frame(top, bg=App.CARD)
-        btns.pack(side="right", padx=10)
+        btns.pack(side="right", padx=S(10))
         top_btns = tk.Frame(btns, bg=App.CARD)
         top_btns.pack()
         self.sw.flat_button(top_btns, "Change",
                             lambda f=filename, l=label: self.change(f, l)).pack(side="left")
         self.sw.flat_button(top_btns, "Paste",
                             lambda f=filename, l=label: self.paste(f, l)).pack(side="left",
-                                                                               padx=(4, 0))
+                                                                               padx=(S(4), 0))
         if custom:
             reset = tk.Label(btns, text="Reset" if (has_builtin or not in_macro_tab) else "Remove",
                              font=(App.FONT, 8), fg=App.SUB, bg=App.CARD, cursor="hand2")
-            reset.pack(pady=(4, 0))
+            reset.pack(pady=(S(4), 0))
             reset.bind("<Button-1>", lambda _e, f=filename, l=label: self.reset(f, l))
             reset.bind("<Enter>", lambda _e, w=reset: w.configure(fg=App.TEXT))
             reset.bind("<Leave>", lambda _e, w=reset: w.configure(fg=App.SUB))
@@ -17534,15 +18794,15 @@ class RecImportWindow(tk.Toplevel):
         self.bind("<Escape>", lambda _e: self.close())
         self.bind("1", lambda _e: self.pick("block"))
         self.bind("2", lambda _e: self.pick("blocks"))
-        scale = max(1.0, self.winfo_fpixels("1i") / 96)
+        scale = icon_scale(self)
 
         head = tk.Frame(self, bg=App.BG)
-        head.pack(side="top", fill="x", padx=24, pady=(22, 0))
+        head.pack(side="top", fill="x", padx=S(24), pady=(S(22), 0))
         photo = tag_image("rec", round(34 * scale))
         if photo is not None:
             lbl = tk.Label(head, image=photo, bg=App.BG, bd=0)
             lbl.photo = photo
-            lbl.pack(side="left", padx=(0, 14))
+            lbl.pack(side="left", padx=(0, S(14)))
         titles = tk.Frame(head, bg=App.BG)
         titles.pack(side="left", fill="x", expand=True)
         tk.Label(titles, text="Use a .rec recording", font=(App.FONT, 14, "bold"), fg=App.TEXT,
@@ -17551,20 +18811,20 @@ class RecImportWindow(tk.Toplevel):
                  font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w").pack(fill="x")
 
         foot = tk.Frame(self, bg=App.BG)
-        foot.pack(side="bottom", fill="x", padx=24, pady=(0, 16))
-        tk.Frame(self, bg=App.BORDER, height=1).pack(side="bottom", fill="x", padx=24, pady=(0, 12))
+        foot.pack(side="bottom", fill="x", padx=S(24), pady=(0, S(16)))
+        tk.Frame(self, bg=App.BORDER, height=S(1)).pack(side="bottom", fill="x", padx=S(24), pady=(0, S(12)))
         tk.Label(foot, text="Esc to cancel", font=(App.FONT, 8), fg=App.SUB, bg=App.BG).pack(side="right")
 
         body = tk.Frame(self, bg=App.BG)
-        body.pack(side="top", fill="both", expand=True, padx=24, pady=(18, 0))
+        body.pack(side="top", fill="both", expand=True, padx=S(24), pady=(S(18), 0))
         tk.Label(body, text="RECORDING", font=(App.FONT, 8, "bold"), fg=App.SUB, bg=App.BG,
                  anchor="w").pack(fill="x")
         row = tk.Frame(body, bg=App.BG)
-        row.pack(fill="x", pady=(6, 0))
+        row.pack(fill="x", pady=(S(6), 0))
         browse = tk.Label(row, text="Browse...", font=(App.FONT, 10, "bold"), fg=App.TEXT, bg=App.FIELD,
-                          padx=14, cursor="hand2", highlightthickness=1,
+                          padx=S(14), cursor="hand2", highlightthickness=1,
                           highlightbackground=App.FIELD_EDGE)
-        browse.pack(side="right", fill="y", padx=(8, 0))
+        browse.pack(side="right", fill="y", padx=(S(8), 0))
         browse.bind("<Enter>", lambda _e: browse.configure(bg=App.FIELD_HOVER))
         browse.bind("<Leave>", lambda _e: browse.configure(bg=App.FIELD))
         browse.bind("<Button-1>", lambda _e: self.browse())
@@ -17572,10 +18832,10 @@ class RecImportWindow(tk.Toplevel):
         self.slot.pack(side="left", fill="x", expand=True)
         self.dd = None
         self.info = tk.Label(body, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w")
-        self.info.pack(fill="x", pady=(8, 0))
+        self.info.pack(fill="x", pady=(S(8), 0))
 
         cards = tk.Frame(body, bg=App.BG)
-        cards.pack(fill="both", expand=True, pady=(14, 14))
+        cards.pack(fill="both", expand=True, pady=(S(14), S(14)))
         cards.columnconfigure(0, weight=1, uniform="cards")
         cards.columnconfigure(1, weight=1, uniform="cards")
         cards.rowconfigure(0, weight=1)
@@ -17592,6 +18852,7 @@ class RecImportWindow(tk.Toplevel):
         x = max(0, editor.winfo_x() + (editor.winfo_width() - self.W) // 2)
         y = max(0, editor.winfo_y() + (editor.winfo_height() - self.H) // 2)
         self.geometry(f"{self.W}x{self.H}+{x}+{y}")
+        remember_window(self, "rec_import", keep=("x", "y"))
         style_title_bar(self, App.BG)
         reveal_window(self)
         self.lift()
@@ -17610,7 +18871,7 @@ class RecImportWindow(tk.Toplevel):
         if not items:
             self.key = ""
             tk.Label(self.slot, text="No recordings yet - press Browse to add a .rec file.",
-                     font=(App.FONT, 10), fg=App.SUB, bg=App.BG, anchor="w").pack(fill="x", pady=8)
+                     font=(App.FONT, 10), fg=App.SUB, bg=App.BG, anchor="w").pack(fill="x", pady=S(8))
         else:
             keys = [it[0] for it in items]
             self.key = pick if pick in keys else (self.key if self.key in keys else keys[0])
@@ -17664,27 +18925,27 @@ class RecImportWindow(tk.Toplevel):
                        cursor="hand2")
         box.grid(row=0, column=col, sticky="nsew", padx=(0, 6) if col == 0 else (6, 0))
         inner = tk.Frame(box, bg=bg)
-        inner.pack(fill="both", expand=True, padx=14, pady=14)
+        inner.pack(fill="both", expand=True, padx=S(14), pady=S(14))
         top = tk.Frame(inner, bg=bg)
         top.pack(fill="x")
         if mode == "block":
-            scale = max(1.0, self.winfo_fpixels("1i") / 96)
+            scale = icon_scale(self)
             photo = tag_image("rec", round(30 * scale))
             if photo is not None:
                 badge = tk.Label(top, image=photo, bg=bg, bd=0)
                 badge.photo = photo
             else:
                 badge = tk.Label(top, text="REC", font=(App.FONT, 11, "bold"), fg="#ffffff",
-                                 bg="#ef4444", padx=10, pady=3)
+                                 bg="#ef4444", padx=S(10), pady=S(3))
         else:
             badge = block_icon(top, "stack", 28, App.ACCENT_TEXT, bg)
         badge.pack(side="left")
         key_lbl = tk.Label(top, text=key, font=(App.FONT, 9, "bold"), fg=App.SUB, bg=bg)
         key_lbl.pack(side="right")
         title_lbl = tk.Label(inner, text=title, font=(App.FONT, 12, "bold"), fg=App.TEXT, bg=bg, anchor="w")
-        title_lbl.pack(fill="x", pady=(12, 4))
+        title_lbl.pack(fill="x", pady=(S(12), S(4)))
         text_lbl = tk.Label(inner, text=text, font=(App.FONT, 9), fg=App.SUB, bg=bg, anchor="nw",
-                            justify="left", wraplength=210)
+                            justify="left", wraplength=S(210))
         text_lbl.pack(fill="x")
         widgets = [box, inner, top, badge, key_lbl, title_lbl, text_lbl]
 
@@ -17743,16 +19004,16 @@ class SaveRecordingWindow(tk.Toplevel):
         self.resizable(False, False)
         self.protocol("WM_DELETE_WINDOW", self.use_default)
         self.bind("<Escape>", lambda _e: self.use_default())
-        scale = max(1.0, self.winfo_fpixels("1i") / 96)
+        scale = icon_scale(self)
 
         # header: tag picture + title
         head = tk.Frame(self, bg=App.BG)
-        head.pack(side="top", fill="x", padx=24, pady=(22, 0))
+        head.pack(side="top", fill="x", padx=S(24), pady=(S(22), 0))
         photo = tag_image("rec", round(34 * scale))
         if photo is not None:
             lbl = tk.Label(head, image=photo, bg=App.BG, bd=0)
             lbl.photo = photo
-            lbl.pack(side="left", padx=(0, 14))
+            lbl.pack(side="left", padx=(0, S(14)))
         titles = tk.Frame(head, bg=App.BG)
         titles.pack(side="left", fill="x", expand=True)
         tk.Label(titles, text="Save your recording", font=(App.FONT, 14, "bold"), fg=App.TEXT,
@@ -17763,53 +19024,54 @@ class SaveRecordingWindow(tk.Toplevel):
 
         # footer first so it always keeps its place
         foot = tk.Frame(self, bg=App.BG)
-        foot.pack(side="bottom", fill="x", padx=24, pady=(0, 20))
-        tk.Frame(self, bg=App.BORDER, height=1).pack(side="bottom", fill="x", padx=24, pady=(0, 16))
+        foot.pack(side="bottom", fill="x", padx=S(24), pady=(0, S(20)))
+        tk.Frame(self, bg=App.BORDER, height=S(1)).pack(side="bottom", fill="x", padx=S(24), pady=(0, S(16)))
 
         body = tk.Frame(self, bg=App.BG)
-        body.pack(side="top", fill="both", expand=True, padx=24, pady=(20, 0))
+        body.pack(side="top", fill="both", expand=True, padx=S(24), pady=(S(20), 0))
         tk.Label(body, text="NAME", font=(App.FONT, 8, "bold"), fg=App.SUB, bg=App.BG,
                  anchor="w").pack(fill="x")
 
         # name field: one bordered box holding the entry and the fixed ".rec" ending
         self.box = tk.Frame(body, bg=App.FIELD, highlightthickness=1, highlightbackground=App.FIELD_EDGE,
                             highlightcolor=App.ACCENT_LINE)
-        self.box.pack(fill="x", pady=(6, 0))
+        self.box.pack(fill="x", pady=(S(6), 0))
         self.v_name = tk.StringVar(value=default)
         self.entry = tk.Entry(self.box, textvariable=self.v_name, font=(App.FONT, 12), fg=App.TEXT,
                               bg=App.FIELD, insertbackground=App.TEXT, relief="flat", bd=0,
                               highlightthickness=0, selectbackground=App.ACCENT,
                               selectforeground="#ffffff")
-        self.entry.pack(side="left", fill="x", expand=True, padx=(12, 4), pady=10)
+        self.entry.pack(side="left", fill="x", expand=True, padx=(S(12), S(4)), pady=S(10))
         tk.Label(self.box, text=REC_EXT, font=(App.FONT, 12), fg=App.SUB, bg=App.FIELD).pack(
-            side="right", padx=(0, 12))
+            side="right", padx=(0, S(12)))
         self.entry.bind("<FocusIn>", lambda _e: self.box.configure(highlightbackground=App.ACCENT_LINE))
         self.entry.bind("<FocusOut>", lambda _e: self.box.configure(highlightbackground=App.FIELD_EDGE))
         self.entry.bind("<Return>", lambda _e: self.save())
 
         # where it goes + a live notice when the name is taken
         where = tk.Frame(body, bg=App.BG)
-        where.pack(fill="x", pady=(14, 0))
+        where.pack(fill="x", pady=(S(14), 0))
         fold = glyph_icon("folder", App.SUB, round(16 * scale))
         if fold is not None:
             fl = tk.Label(where, image=fold, bg=App.BG, bd=0)
             fl.photo = fold
-            fl.pack(side="left", padx=(0, 8))
+            fl.pack(side="left", padx=(0, S(8)))
         self.where_lbl = tk.Label(where, text=self._short(folder), font=(App.FONT, 9), fg=App.SUB,
                                   bg=App.BG, anchor="w", justify="left")
         self.where_lbl.pack(side="left", fill="x", expand=True)
         self.note = tk.Label(body, text="", font=(App.FONT, 9), fg="#fbbf24", bg=App.BG, anchor="w")
-        self.note.pack(fill="x", pady=(8, 0))
+        self.note.pack(fill="x", pady=(S(8), 0))
         self.v_name.trace_add("write", lambda *_a: self.refresh())
 
         # buttons
         self._button(foot, "Save", True, self.save).pack(side="right")
-        self._button(foot, "Use default name", False, self.use_default).pack(side="right", padx=(0, 10))
+        self._button(foot, "Use default name", False, self.use_default).pack(side="right", padx=(0, S(10)))
         tk.Label(foot, text="Enter to save", font=(App.FONT, 8), fg=App.SUB, bg=App.BG).pack(side="left")
 
         x = max(0, app.root.winfo_x() + (app.root.winfo_width() - self.W) // 2)
         y = max(0, app.root.winfo_y() + (app.root.winfo_height() - self.H) // 2)
         self.geometry(f"{self.W}x{self.H}+{x}+{y}")
+        remember_window(self, "save_recording", keep=("x", "y"))
         style_title_bar(self, App.BG)
         self.refresh()
         reveal_window(self)
@@ -17831,7 +19093,7 @@ class SaveRecordingWindow(tk.Toplevel):
         fill, hover = (App.ACCENT, mix_color(App.ACCENT, "#ffffff", 0.18)) if primary else \
             (App.FIELD, App.FIELD_HOVER)
         b = tk.Label(parent, text=text, font=(App.FONT, 10, "bold"), fg="#ffffff" if primary else App.TEXT,
-                     bg=fill, padx=18, pady=8, cursor="hand2", highlightthickness=1,
+                     bg=fill, padx=S(18), pady=S(8), cursor="hand2", highlightthickness=1,
                      highlightbackground=fill if primary else App.FIELD_EDGE)
         b.bind("<Enter>", lambda _e: b.configure(bg=hover))
         b.bind("<Leave>", lambda _e: b.configure(bg=fill))
@@ -17895,15 +19157,15 @@ class RecordChoiceWindow(tk.Toplevel):
             self.bind("2", lambda _e: self.pick("rec"))
 
         tk.Label(self, text="What do you want to record?", font=(App.FONT, 14, "bold"), fg=App.TEXT,
-                 bg=App.BG, anchor="w").pack(side="top", fill="x", padx=22, pady=(20, 2))
+                 bg=App.BG, anchor="w").pack(side="top", fill="x", padx=S(22), pady=(S(20), S(2)))
         tk.Label(self, text="Pick a format. A .rec recording asks for a name when you stop it.",
-                 font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w").pack(side="top", fill="x", padx=22)
+                 font=(App.FONT, 9), fg=App.SUB, bg=App.BG, anchor="w").pack(side="top", fill="x", padx=S(22))
 
         foot = tk.Frame(self, bg=App.BG)                # packed first so it always keeps its place
-        foot.pack(side="bottom", fill="x", padx=22, pady=(0, 16))
-        tk.Frame(self, bg=App.BORDER, height=1).pack(side="bottom", fill="x", padx=22, pady=(0, 12))
+        foot.pack(side="bottom", fill="x", padx=S(22), pady=(0, S(16)))
+        tk.Frame(self, bg=App.BORDER, height=S(1)).pack(side="bottom", fill="x", padx=S(22), pady=(0, S(12)))
         cards = tk.Frame(self, bg=App.BG)
-        cards.pack(side="top", fill="both", expand=True, padx=22, pady=(16, 14))
+        cards.pack(side="top", fill="both", expand=True, padx=S(22), pady=(S(16), S(14)))
         cards.columnconfigure(0, weight=1, uniform="cards")
         cards.columnconfigure(1, weight=1, uniform="cards")
         cards.rowconfigure(0, weight=1)
@@ -17918,15 +19180,16 @@ class RecordChoiceWindow(tk.Toplevel):
         self.v_count = tk.BooleanVar(value=bool(settings.get("rec_countdown", True)))
         ToggleSwitch(foot, self.v_count, command=self._count_changed, parent_bg=App.BG).pack(side="left")
         tk.Label(foot, text="Countdown", font=(App.FONT, 10, "bold"), fg=App.TEXT, bg=App.BG).pack(
-            side="left", padx=(10, 0))
+            side="left", padx=(S(10), 0))
         self.count_note = tk.Label(foot, text="", font=(App.FONT, 9), fg=App.SUB, bg=App.BG)
-        self.count_note.pack(side="left", padx=(8, 0))
+        self.count_note.pack(side="left", padx=(S(8), 0))
         tk.Label(foot, text="Esc to cancel", font=(App.FONT, 8), fg=App.SUB, bg=App.BG).pack(side="right")
         self._count_changed()
 
         x = max(0, app.root.winfo_x() + (app.root.winfo_width() - self.W) // 2)
         y = max(0, app.root.winfo_y() + (app.root.winfo_height() - self.H) // 2)
         self.geometry(f"{self.W}x{self.H}+{x}+{y}")
+        remember_window(self, "record_choice", keep=("x", "y"))
         style_title_bar(self, App.BG)
         reveal_window(self)
         self.lift()
@@ -17938,25 +19201,25 @@ class RecordChoiceWindow(tk.Toplevel):
                        cursor="hand2" if enabled else "arrow")
         box.grid(row=0, column=col, sticky="nsew", padx=(0, 6) if col == 0 else (6, 0))
         inner = tk.Frame(box, bg=bg)
-        inner.pack(fill="both", expand=True, padx=14, pady=14)
+        inner.pack(fill="both", expand=True, padx=S(14), pady=S(14))
         top = tk.Frame(inner, bg=bg)
         top.pack(fill="x")
-        scale = max(1.0, self.winfo_fpixels("1i") / 96)
+        scale = icon_scale(self)
         photo = tag_image(fmt, round(34 * scale)) if enabled else None   # tag_rec.png / tag_ymir.png
         if photo is not None:
             badge_lbl = tk.Label(top, image=photo, bg=bg, bd=0)
             badge_lbl.photo = photo
         else:
             badge_lbl = tk.Label(top, text=badge, font=(App.FONT, 12, "bold"), fg=badge_colors[1],
-                                 bg=badge_colors[0] if enabled else App.DIS_FILL, padx=10, pady=3)
+                                 bg=badge_colors[0] if enabled else App.DIS_FILL, padx=S(10), pady=S(3))
         badge_lbl.pack(side="left")
         key_lbl = tk.Label(top, text=key if enabled else "", font=(App.FONT, 9, "bold"), fg=App.SUB, bg=bg)
         key_lbl.pack(side="right")
         title_lbl = tk.Label(inner, text=title, font=(App.FONT, 12, "bold"),
                              fg=App.TEXT if enabled else App.DIS_TEXT, bg=bg, anchor="w")
-        title_lbl.pack(fill="x", pady=(12, 4))
+        title_lbl.pack(fill="x", pady=(S(12), S(4)))
         text_lbl = tk.Label(inner, text=text, font=(App.FONT, 9), fg=App.SUB, bg=bg, anchor="nw",
-                            justify="left", wraplength=190)
+                            justify="left", wraplength=S(190))
         text_lbl.pack(fill="x")
         plain = [box, inner, top, key_lbl, title_lbl, text_lbl]
         if photo is not None:
@@ -17964,7 +19227,7 @@ class RecordChoiceWindow(tk.Toplevel):
         if note:
             plain.append(tk.Label(inner, text=note, font=(App.FONT, 9, "bold"), fg="#fbbf24", bg=bg,
                                   anchor="w"))
-            plain[-1].pack(fill="x", pady=(8, 0))
+            plain[-1].pack(fill="x", pady=(S(8), 0))
         if not enabled:
             return
         everything = plain + [badge_lbl]
@@ -18026,15 +19289,15 @@ class ChangelogWindow(tk.Toplevel):
         self.configure(bg=App.BG)
         self.transient(app.root)
         self.attributes("-topmost", True)
-        self.minsize(380, 300)
+        self.minsize(S(380), S(300))
         self.protocol("WM_DELETE_WINDOW", lambda: fade_close(self))
 
         tk.Label(self, text="Changelog", font=(App.FONT, 13, "bold"), fg=App.TEXT, bg=App.BG,
-                 anchor="w").pack(side="top", fill="x", padx=18, pady=(14, 8))
+                 anchor="w").pack(side="top", fill="x", padx=S(18), pady=(S(14), S(8)))
         wrap = tk.Frame(self, bg=App.BG)
-        wrap.pack(side="top", fill="both", expand=True, padx=(18, 8), pady=(0, 14))
+        wrap.pack(side="top", fill="both", expand=True, padx=(S(18), S(8)), pady=(0, S(14)))
         self.text = tk.Text(wrap, wrap="word", bg=App.LOGBG, fg=App.TEXT, relief="flat",
-                            font=(App.FONT, 10), padx=14, pady=10, bd=0, highlightthickness=1,
+                            font=(App.FONT, 10), padx=S(14), pady=S(10), bd=0, highlightthickness=1,
                             highlightbackground=App.BORDER, cursor="arrow", spacing3=2)
         sb = ttk.Scrollbar(wrap, command=self.text.yview)
         self.text.configure(yscrollcommand=sb.set)
@@ -18069,7 +19332,7 @@ class ChangelogWindow(tk.Toplevel):
 
     def _add_rule(self, color):
         """A thin line under a heading (like on GitHub)."""
-        rule = tk.Frame(self.text, bg=color, height=1, width=400)
+        rule = tk.Frame(self.text, bg=color, height=S(1), width=S(400))
         start = self.text.index("end-1c")
         self.text.window_create("end-1c", window=rule)
         self.text.insert("end-1c", "\n")
@@ -18135,7 +19398,15 @@ def main():
     apply_settings()
     register_hotkeys()
     bot_restart()         # Discord bot mode: start listening for !commands
+    global UI_SCALE
+    UI_SCALE = _screen_scale()
+    if abs(UI_SCALE - settings.get("ui_scale", 1.0)) > 0.01:
+        settings.pop("window", None)
+        settings.pop("windows", None)
+        save_windows()
+    settings["ui_scale"] = UI_SCALE
     root = tk.Tk()
+    apply_ui_scale(root)
     App(root)
     push_stats(save=False)  # show the saved numbers right away
     root.mainloop()
