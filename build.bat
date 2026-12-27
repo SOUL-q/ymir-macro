@@ -3,13 +3,13 @@ setlocal
 cd /d "%~dp0"
 
 set "VERSION="
-for /f "tokens=2 delims== " %%a in ('findstr /b /c:"VERSION = " main.py') do set "VERSION=%%~a"
+if exist "ymir\version.txt" set /p VERSION=<"ymir\version.txt"
 if not defined VERSION set "VERSION=unknown"
 echo === Building ymir %VERSION% ===
 
 rem Check everything is here before touching the old build
 set "MISSING="
-for %%f in ("main.py" "change.md" "credit.md" "README.md" "image\ymir.ico" "guides\." "built in\.") do (
+for %%f in ("main.py" "ymir\version.txt" "change.md" "credit.md" "README.md" "image\ymir.ico" "guides\." "built in\.") do (
     if not exist "%%~f" (
         echo Missing: %%~f
         set "MISSING=1"
@@ -30,6 +30,7 @@ if exist main.spec del main.spec
 echo Building ymir.exe...
 python -m PyInstaller --onefile --noconsole --clean --name ymir --icon "image\ymir.ico" ^
     --add-data "image;image" ^
+    --add-data "ymir\version.txt;ymir" ^
     --add-data "guides;guides" ^
     --add-data "built in;built in" ^
     --add-data "change.md;." ^

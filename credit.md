@@ -11,6 +11,10 @@ https://www.youtube.com/@SOULisCOOL1
 - FreakyJuice for providing their account 
 - Hamustra for helping me progress in the game
 
+## Testers
+- warior2493
+- angypants5
+
 ## Inspired by Yato macro (DeepFish)
 Parts of ymir's Fisch mode are adapted from DeepFish BETA, Copyright (c) 2026 Yato:
 - Auto setup at start (graphics, zoom, camera)

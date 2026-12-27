@@ -25,13 +25,25 @@
 - **Two ways to make a macro:** write a short script or build it from blocks.
 - **Recorder:** record your mouse and keyboard, and play TinyTask-style `.rec` files.
 - **Picture detection:** wait for, react to or click things that appear on screen.
-- **Discord:** messages, screenshots, embeds, stats graphs and remote control.
+- **Discord:** run and error alerts, screenshots, embeds, scheduled stat graphs and remote control.
 - **Sharing:** pack a macro, its pictures, recordings and guide into one `.ymirpack`.
-- **Fisch mode:** automatic reeling, shaking, rod modes and catch logging.
+- **Fisch mode:** automatic reeling and shaking, rod types, catch logging, a fish tracker and a session report.
 - **Stats:** run count, errors and loot counters, plus a compact stats bar while running.
 - **Custom look:** many themes, accent colours, fonts and corner styles.
 - **Multi-monitor:** choose which screen the macro watches.
 - **Update checker:** looks for new releases, and the Windows `.exe` can update itself.
+
+## 🎨 Themes
+
+Pick a theme in **Settings > UI**. Accent colour, font, corners and animation speed are under **Advanced settings** in the same section. The Christmas theme is offered from 1 December to 10 January.
+
+Here are six of the themes:
+
+<div align="center">
+<img src="guides/images/themes.png" alt="ymir in the Default, Mono, Ocean, Gold, Christmas and Synthwave themes" width="720">
+</div>
+
+*Default, Mono, Ocean, Gold, Christmas and Synthwave.*
 
 ## 🚀 Getting started
 
@@ -109,6 +121,8 @@ discordshot Run finished at {time}
 | `reel [X Y W H] [OPTIONS]` | Play the Fisch reel minigame |
 | `imgclick PICTURE [SECONDS] [right]` | Find a picture and click it |
 | `rec NAME` | Play a recording |
+| `waitgone PICTURE` | Wait until a picture has left the screen |
+| `discordgraph TITLE` | Send the stats graph |
 | `log TEXT` / `status TEXT` | Write to the activity log or status card |
 | `action TITLE \| DETAIL` | Set the status card text |
 | `loot NAME \| AMOUNT \| PICTURE \| main/extra` | Count a drop |
@@ -123,6 +137,7 @@ Each of these blocks closes with `end`.
 
 - `repeat [TIMES]` loops the commands inside. Leave out the number to loop forever.
 - `if find PICTURE` runs commands only when a picture is visible. It supports `else`, `not`, `and` and `or`.
+- `schedule interval HOURS` runs its commands on the hours of the clock. `schedule clock HOURS` runs them every so many hours of run time.
 - `step NAME` groups commands and shows the progress on the status card.
 - `listen find PICTURE every 1 cooldown 5` keeps checking while the macro runs, and reacts when the picture appears.
 - `together` runs up to 6 lanes at once. Start each extra lane with `also [SECONDS]`.
@@ -149,9 +164,9 @@ The block editor lets you build the same macros without typing commands. Press *
 |---|---|
 | Keyboard | Press key, Double-tap key, Hold key, Key down, Key up, Spam key |
 | Mouse | Click, Spam click, Mouse down, Mouse up, Move mouse, Move relative, Click picture |
-| Logic | Wait, Repeat, If / Else, Listener, At the same time (lanes), Step, Stop macro |
+| Logic | Wait, Wait until gone, Schedule, Repeat, If / Else, Listener, At the same time (lanes), Step, Stop macro |
 | Info | Action text, Add loot, Log message, Status message, Comment |
-| Discord | Discord message, Discord screenshot, Discord embed |
+| Discord | Discord message, Discord screenshot, Discord embed, Discord graph |
 | Recordings | REC block, Import `.rec` |
 | Fisch | Reel minigame |
 
@@ -165,14 +180,23 @@ Add `tag: fisch` to a macro's header (or set its tag to Fisch in the editor). Th
 
 | Option | What it does |
 |---|---|
-| Rod type | Normal, Dreambreaker, Requiem or Darkheart |
+| Rod type | Normal, Dreambreaker, Requiem, Darkheart, Pinion's Aria or Blackfairy. Type in the field to search |
+| Do music minigame | Catches falling notes, on rods that have them |
+| Reel / Shake detection | Standard goes by colour, Pictures matches your pictures. Blackfairy needs Pictures for its reel |
 | Shake mode | Navigation presses Enter for you, Off lets you shake yourself |
+| Simulation | Shows a live picture of the reel while the macro runs |
+| Simulation position | Middle, Top, Left or Right of the screen |
+| Auto detect / Select region / Reset | Find the reel bar, drag a box around it, or clear it |
+
+Under **Advanced settings**:
+
+| Option | What it does |
+|---|---|
 | Shake every (ms) | Time between Enter presses |
 | Cast hold (s) | How long to hold the cast, if the script lets `reel` cast |
 | Give up on a bite after (s) | How long to wait before trying again |
 | Rod slot key | Re-equips the rod after no bite |
 | Auto setup at start | Sets graphics, zoom and camera |
-| Select region | Drag a box tightly around the whole reel bar |
 
 For Navigation shaking, press `\` in Roblox once to turn on UI navigation.
 
@@ -186,6 +210,16 @@ reel wait=30 tol=25 shake=0 cast=0
 
 On Windows, ymir also reads the catch message, logs the fish, weight and rarity, and posts it to Discord if a webhook or bot is set up.
 
+### Simulation overlay
+
+Turn on **Simulation** to see what the macro is doing on the reel: the bar, the fish, your last catch and the session value. The overlay follows your theme.
+
+<div align="center">
+<img src="guides/images/overlay_themes.png" alt="Simulation overlay in six themes" width="720">
+</div>
+
+*Example overlay with made-up values.*
+
 ### Fisch report
 
 With a Fisch macro selected on Windows, the stats graph becomes a Fisch report:
@@ -196,12 +230,19 @@ With a Fisch macro selected on Windows, the stats graph becomes a Fisch report:
 
 *Example graph with made-up catches.*
 
-- Fish caught, fish per hour, catch rate and catches that are Mythical or better
+- Fish caught, fish per hour, catch rate and estimated sell value, based on wiki prices
+- Your level and the levels gained
+- Money earned this session, with the Blackfairy rod
 - Catches over time and the share of each rarity, up to Divine Secret
-- The best catches of the period and totals for the session
-- A Relics panel with a count for each kind, once you've caught one
+- The best catches and totals for the session, including Mythical or better
+- A fish tracker (see below)
+- A Relics panel with a count for each kind
 
-Every catch is saved to `fisch_catches.json` with its time, fish, weight, rarity, mutation, size, traits, text colour and level (if read). **Reset** clears this file, including the relic counts.
+#### Fish tracker
+
+In **Settings > Discord > Stats graph**, pick up to three things to count: a mutation, a fish, or both together. Type in a field to search. A row left as **Any + Any** is not shown. The tracker settings appear only while a Fisch macro is selected.
+
+Every catch is saved to `fisch/fisch_catches.json` with its time, fish, weight, rarity, mutation, size, traits, text colour and level (if read). **Reset** clears this file, including the relic counts.
 
 See [credits](credit.md) for the projects this mode draws on.
 
@@ -219,8 +260,19 @@ Set this up in **Settings > Discord**, using either a webhook or a bot. You can 
 
 - a message after each run or when an error happens
 - an optional ping
-- a stats graph every 1 to 24 hours, counted from when the macro starts or sent **On the clock** (on full hours)
+- a stat graph every 1 to 24 hours (see below)
 - embeds made with the Embed builder
+
+### Stat graph
+
+Turn on **Stat graph**, set **Send every** and pick the timing:
+
+- **Clock:** on full hours, such as 14:00 and 15:00
+- **Interval:** counted from when the macro starts
+
+The graph never pings you. A last one is also sent when you stop after 15 minutes or more. With **Stat graph** off, no graph is sent on its own.
+
+### Bot commands
 
 With a bot, you can also control the macro from your channel:
 
@@ -234,6 +286,10 @@ Only the user IDs you enter in Settings can use commands. The bot needs **Messag
 
 Full steps are in the [Discord guide](guides/webhook.md).
 
+## 🖥️ Compact mode
+
+Turn on **Compact mode** in **Settings > UI > Layout** to replace the window with a small stats bar while the macro runs. You can then set the **Mini bar position** to Left, Middle or Right.
+
 ## 📁 Your files
 
 Everything is saved in `Documents/ymir`.
@@ -244,7 +300,7 @@ Everything is saved in `Documents/ymir`.
 | `Recordings` | Your `.rec` files |
 | `asset_override` | Your pictures |
 
-Fisch mode also keeps `fisch_catches.json` there.
+Fisch mode keeps its files, including `fisch_catches.json`, in the `fisch` folder.
 
 ## ⚠️ Use responsibly
 

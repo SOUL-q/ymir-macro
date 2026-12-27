@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+venv/
+
+# PyInstaller build output (the .exe goes in GitHub Releases, not in the code)
+/build/
+/dist/
+*.spec
+
+# Editors and Windows
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Logs and secrets
+*.log
+.env
+ymir_secrets*.json
