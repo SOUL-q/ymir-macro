@@ -40,7 +40,7 @@ Pick a theme in **Settings > UI**. Accent colour, font, corners and animation sp
 Here are six of the themes:
 
 <div align="center">
-<img src="guides/images/themes.png" alt="ymir in the Default, Mono, Ocean, Gold, Christmas and Synthwave themes" width="720">
+<img src="guides/images/ymir_themes.png" alt="ymir in the Default, Mono, Ocean, Gold, Christmas and Synthwave themes" width="720">
 </div>
 
 *Default, Mono, Ocean, Gold, Christmas and Synthwave.*
@@ -64,6 +64,25 @@ python main.py
 ```
 
 On macOS, install `pyautogui` and `pynput` instead of `keyboard` and `pydirectinput`, and allow Accessibility and Input Monitoring. `tkinterdnd2` is optional and adds drag and drop there.
+
+### Building the `.exe`
+
+On Windows, run `build.bat`. It installs the build tools and puts `ymir.exe`, its checksum files and `version.txt` in `dist`. The version number comes from `ymir/version.txt`, so change it there before a release.
+
+### Project layout
+
+| Path | Contents |
+|---|---|
+| `main.py` | Starts the app |
+| `ymir/` | The app's code |
+| `ymir/version.txt` | Release version number |
+| `ymir/fisch/` | Fisch mode: reel, Blackfairy and catch reading |
+| `ymir/macros/` | Macro files, parser, runtime and recorder |
+| `ymir/discord/` | Webhook, bot and reports |
+| `ymir/ui/` | Windows and widgets (`app`, `settings` and `editor` have their own folders) |
+| `image/` | Logo, icons and built-in pictures |
+| `guides/` | Guides and their screenshots |
+| `built in/` | Built-in macros |
 
 ### Default hotkeys
 
@@ -215,7 +234,7 @@ On Windows, ymir also reads the catch message, logs the fish, weight and rarity,
 Turn on **Simulation** to see what the macro is doing on the reel: the bar, the fish, your last catch and the session value. The overlay follows your theme.
 
 <div align="center">
-<img src="guides/images/overlay_themes.png" alt="Simulation overlay in six themes" width="720">
+<img src="guides/images/ymir_overlay_themes.png" alt="Simulation overlay in six themes" width="720">
 </div>
 
 *Example overlay with made-up values.*
@@ -225,7 +244,7 @@ Turn on **Simulation** to see what the macro is doing on the reel: the bar, the 
 With a Fisch macro selected on Windows, the stats graph becomes a Fisch report:
 
 <div align="center">
-<img src="guides/images/example_graph.png" alt="Example Fisch report with catch rate, rarity charts, best catches and relics" width="720">
+<img src="guides/images/fisch_report_example.png" alt="Example Fisch report with catch rate, rarity charts, best catches and relics" width="720">
 </div>
 
 *Example graph with made-up catches.*
