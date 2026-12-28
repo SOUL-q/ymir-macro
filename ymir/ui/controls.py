@@ -162,7 +162,7 @@ class ActionCell(tk.Frame):
     def draw(self):
         bg = ModernDropdown.HOVER if self.hot and self.enabled else ModernDropdown.BG
         color = ModernDropdown.ACCENT if self.enabled else ModernDropdown.SUB
-        px = round(18 * icon_scale(self))
+        px = round((28 if self.kind.startswith("rod_") else 18) * icon_scale(self))
         photo = book_icon(color, px) if self.kind == "book" else glyph_icon(self.kind, color, px)
         self.configure(bg=bg)
         self.icon.configure(bg=bg, image=photo or "")

@@ -217,6 +217,13 @@ def debug_note(label, match, passed):
         _debug_hits[label] = (time.time(), match[0], match[1], match[3], match[4], match[2], passed)
 
 
+def debug_forget(*labels):
+    """Take outlines off now, for something known to be gone."""
+    with _debug_lock:
+        for label in labels:
+            _debug_hits.pop(label, None)
+
+
 def find_template(screen_bgr, template, threshold, scales=None, label=None):
     from ymir import preferences
     best = best_match(screen_bgr, template, scales)

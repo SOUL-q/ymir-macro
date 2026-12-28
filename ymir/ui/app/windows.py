@@ -154,6 +154,11 @@ class WindowsMixin:
     def on_configure(self, event):
         if event.widget is not self.root:      # ignore the child widgets
             return
+        from ymir.ui import animation
+        state = self.root.state()
+        if {state, getattr(self, "win_state", "normal")} == {"normal", "zoomed"}:
+            animation.cover_redraw(self.root)  # maximized or restored
+        self.win_state = state
         if self.geo_job:
             self.root.after_cancel(self.geo_job)
         self.geo_job = self.root.after(800, self.save_window)   # once it stops moving

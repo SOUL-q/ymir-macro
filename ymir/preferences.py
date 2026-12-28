@@ -73,7 +73,8 @@ settings = {
     "rec_countdown": True,  # Record window > Countdown: wait 5 s (with an on-screen countdown) before recording
     "show_conf": False,     # Fix image detection: show the Confidence sliders
     "debug": False,         # Settings > Macros > Show overlay: outline every picture the macro finds, with its score
-    "capture_fps": 0,       # Settings > Macros > Overlay: reel screenshots per second (0 = no limit)
+    "test_overlay": False,  # Settings > Macros > Debug: watch only; never saved as on after a restart
+    "capture_fps": 0,       # Settings > Macros > Debug: reel screenshots per second (0 = no limit)
     "image_conf": {},       # {picture file name: confidence} (only the sliders that were moved)
     "monitor": 1,           # Settings > Keybinds > Monitor: 1 = first monitor, 2 = second, ...
     "window": None,         # {"x", "y", "w", "h"} of the main window (None = never moved/resized)

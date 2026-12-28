@@ -38,13 +38,17 @@ class MacrosTab:
                      "To share a macro, open Manage and press Share.")
 
         # the overlay, right under the macro
-        c = self.card(page, "OVERLAY", "See what the macro sees.")
+        c = self.card(page, "DEBUG", "See what the macro sees.")
         self.v_debug = tk.BooleanVar(value=bool(settings.get("debug", False)))
         self.check(c, "Show overlay", self.v_debug, self.on_debug_toggle)
         self.hint(c, "On: while the macro runs, every picture it recognises is outlined on screen in "
                      "real time with its match score (green = accepted, amber = seen but below its "
                      "threshold). Windows and macOS only.")
         self.reel_box = tk.Frame(c, bg=window.App.CARD)    # fisch macros only (see show_fisch)
+        self.v_test = tk.BooleanVar(value=bool(settings.get("test_overlay", False)))
+        self.check(self.reel_box, "Test overlay", self.v_test, self.on_test_toggle)
+        self.hint(self.reel_box, "On: Run only watches. Nothing is clicked or pressed, and the overlay and "
+                                 "simulation are shown. Fish by hand to check what the macro sees.")
         tk.Label(self.reel_box, text="Reel screenshots per second", font=(window.App.FONT, 10), fg=window.App.TEXT, bg=window.App.CARD,
                  anchor="w").pack(fill="x", pady=(S(10), S(4)))
         ModernDropdown(self.reel_box, [(str(n), f"{n} per second" if n else "No limit",
@@ -54,7 +58,7 @@ class MacrosTab:
         self.hint(self.reel_box, "Lower uses less CPU, but the bar may follow the fish less accurately.")
 
         self.fisch_box = tk.Frame(page, bg=page.cget("bg"), height=S(1))
-        self.fisch_box.pack(fill="x")
+        self.fisch_box.pack(fill="x", before=c.master)     # fisch settings sit above the overlay
         self.build_fisch()
         self.v_family.trace_add("write", lambda *_a: self.show_fisch())
         self.show_fisch()

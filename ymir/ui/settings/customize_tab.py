@@ -2,6 +2,7 @@
 from tkinter import colorchooser, font as tkfont
 import tkinter as tk
 
+from ymir.control import request_stop, running
 from ymir.config import MINI_POS_OPTIONS
 from ymir.control import running
 from ymir.preferences import MAX_LOOP_DELAY, MAX_LOOP_TIMES, loop_summary, settings
@@ -103,6 +104,12 @@ class CustomizeTab:
         if not settings["debug"]:
             with _debug_lock:
                 _debug_hits.clear()
+
+    def on_test_toggle(self):
+        settings["test_overlay"] = bool(self.v_test.get())
+        if running():               # a run keeps the way it started, so stop it
+            request_stop()
+            self.say("Macro stopped. Press Run to use the new setting.")
 
     def on_capture_fps(self, key):
         settings["capture_fps"] = int(key)

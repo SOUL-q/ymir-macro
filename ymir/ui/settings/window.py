@@ -214,6 +214,7 @@ class SettingsWindow(KeysTab,
     def retheme(self, tab):
         """The theme changed: rebuild this window in the new look (same place, same size)."""
         from ymir.ui.app import window
+        from ymir.ui import animation
         from ymir.ui import titlebar
         self.commit()
         old_w, old_h = self.winfo_width(), self.winfo_height()
@@ -227,7 +228,7 @@ class SettingsWindow(KeysTab,
         self.geometry(f"{max(old_w, self.winfo_reqwidth())}x{max(old_h, self.winfo_reqheight())}")
         titlebar.style_title_bar(self, window.App.BG)   # (this also lets Tk paint everything once, still unseen)
         try:
-            self.attributes("-alpha", 1.0)
+            self.attributes("-alpha", animation.SHOWN)
         except tk.TclError:
             pass
         self.app.keep_settings_on_top()

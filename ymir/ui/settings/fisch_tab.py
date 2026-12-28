@@ -3,11 +3,15 @@ import mss
 import numpy as np
 import time
 import tkinter as tk
+from tkinter import messagebox
 
 from ymir.events import log
 from ymir.fisch.bar_finder import find_any_bar, fisch_settings
 from ymir.fisch.blackfairy import BLACKFAIRY
+from ymir.fisch import custom_rods
+from ymir.fisch.halibut import HALIBUT
 from ymir.fisch.reel import ARIA, _parse_reel
+from ymir.fisch.strike import SPECIAL_KEYS
 from ymir.macros.files import custom_macro_is_fisch, is_custom
 from ymir.monitors import macro_monitor_rect
 from ymir.preferences import settings
@@ -27,15 +31,19 @@ class FischTab:
         self.fisch_inner = tk.Frame(self.fisch_box, bg=self.fisch_box.cget("bg"))
         c = self.card(self.fisch_inner, "FISCH", "Reel, rod and shake settings.")
         cfg = fisch_settings()
+        self.rod_note = None
+        self.section(c, "Basic settings", first=True)
         grid = tk.Frame(c, bg=window.App.CARD)
         grid.pack(fill="x", pady=(S(8), S(8)))
         look = dict(font=(window.App.FONT, 10), fg=window.App.TEXT, bg=window.App.LOGBG, relief="flat",
                     highlightthickness=1, highlightbackground=window.App.BORDER)
         self.fisch_vars = {}
-        rows = (("rodtype", "Rod type"), ("music", "Do music minigame"), ("detect", "Notes / SHAKE detection"), ("nav", "Shake mode"), ("shake_ms", "Shake every (ms)"), ("cast", "Cast hold (s)"),
+        rows = (("rodtype", "Rod type"), ("music", "Do music minigame"), ("detect", "Notes / SHAKE detection"), ("nav", "Shake mode"), ("sword", "Enable sword minigame"),
+                ("special_key", "Special move Keybind"), ("shake_ms", "Shake every (ms)"), ("cast", "Cast hold (s)"),
                 ("wait", "Give up on a bite after (s)"), ("rod", "Rod slot key (to unstick)"),
                 ("setup", "Auto setup at start"))
         self.music_row = []
+        self.sword_row = []
         self.detect_title = None
         self.sim_var = tk.BooleanVar(value=cfg["sim"] == "On")
         widgets.switch_row(c, "Simulation (live picture of the reel)", self.sim_var,
@@ -50,9 +58,10 @@ class FischTab:
                                          ("Left", "left edge", None), ("Right", "right edge", None)]
                ).pack(side="right")
         self.sim_pos_var.trace_add("write", lambda *_a: self.save_fisch(sim_pos=self.sim_pos_var.get()))
-        head = tk.Label(c, font=(window.App.FONT, 10), fg=window.App.TEXT, bg=window.App.CARD, anchor="w",
+        tk.Frame(c, height=1, bg=window.App.BORDER).pack(fill="x", pady=(S(12), 0))
+        head = tk.Label(c, font=(window.App.FONT, 11, "bold"), fg=window.App.TEXT, bg=window.App.CARD, anchor="w",
                         cursor="hand2")
-        head.pack(fill="x", pady=(S(8), S(8)))
+        head.pack(fill="x", pady=(S(10), S(6)))
         more = tk.Frame(c, bg=window.App.CARD)             # the advanced rows, packed only while open
         advanced = ("shake_ms", "cast", "wait", "rod", "setup")
         titles = []
@@ -79,6 +88,11 @@ class FischTab:
             if key == "nav":
                 field = picker.Picker(box, var, [("Navigation", "taps Enter for you", None),
                                            ("Off", "you shake yourself", None)])
+            elif key == "sword":
+                field = picker.Picker(box, var, [("On", "press your key on the sword", None),
+                                           ("Off", "only do the reeling", None)])
+            elif key == "special_key":
+                field = picker.Picker(box, var, [(name, "", None) for name in SPECIAL_KEYS])
             elif key == "music":
                 field = picker.Picker(box, var, [("Off", "just catch the fish", None),
                                            ("On", "catch some falling notes", None)])
@@ -90,11 +104,12 @@ class FischTab:
                                            ("Off", "leave the camera alone", None)])
             elif key == "rodtype":
                 field = picker.Picker(box, var, [("Normal", "most rods", None),
-                                           ("Dreambreaker", "controls flip mid-reel", None),
-                                           ("Requiem", "slower clicks", None),
-                                           ("Darkheart", "screen goes black", None),
                                            (ARIA, "glowing pastel bar", None),
-                                           (BLACKFAIRY, "sword bar", None)], search=True)
+                                           (HALIBUT, "catches the ! marks", None),
+                                           (BLACKFAIRY, "sword bar", None),
+                                           ("Dreambreaker", "Untested", None),
+                                           ("Requiem", "Untested", None),
+                                           ("Darkheart", "Untested", None)], search=True)
             else:
                 field = tk.Entry(box, textvariable=var, width=14, insertbackground=window.App.TEXT, **look)
             field.grid(row=i, column=1, sticky="ew", pady=S(3))
@@ -103,11 +118,30 @@ class FischTab:
             var.trace_add("write", lambda *_a: self.save_fisch())
             if key == "music":
                 self.music_row = [title, field]
+            if key == "sword":
+                self.sword_row = [title, field]
+            if key == "special_key":
+                self.sword_row += [title, field]
+        custom = tk.Frame(more, bg=window.App.CARD)         # its own section under the advanced rows
+        custom.grid(row=len(rows), column=0, columnspan=2, sticky="ew")
+        self.section(custom, "Custom rods", "Teach the macro a rod it doesn't know.")
+        var = self.fisch_vars["custom_rod"] = tk.StringVar(
+            value=cfg["custom_rod"] if cfg["custom_rod"] in custom_rods.rod_names() else custom_rods.OFF)
+        picker.Picker(custom, var, lambda: [(custom_rods.OFF, "use the rod type", None)] +
+                      [(n, "your rod", None) for n in custom_rods.rod_names()]).pack(fill="x")
+        self.rod_note = self.hint(custom)
+        tools = ActionBar(custom)
+        tools.pack(fill="x", pady=(S(8), 0))
+        tools.add("rod_new", "New rod", lambda: self.edit_rod(None))
+        self.rod_buttons = (tools.add("rod_edit", "Edit rod", self.edit_picked_rod),
+                            tools.add("rod_delete", "Delete rod", self.delete_picked_rod))
+        var.trace_add("write", lambda *_a: self.save_fisch())
         widest = max(t.winfo_reqwidth() for t in titles) + S(12)
         for box in (grid, more):                    # so the fields line up in both
             box.columnconfigure(0, minsize=widest)
             box.columnconfigure(1, weight=1)
         show(getattr(self, "fisch_advanced", False))
+        self.section(c, "Reel region")
         self.fisch_region = tk.Label(c, font=(window.App.FONT, 9), fg=window.App.SUB, bg=window.App.CARD, anchor="w")
         self.fisch_region.pack(fill="x", pady=(0, S(6)))
         bar = ActionBar(c)
@@ -118,6 +152,17 @@ class FischTab:
         self.hint(c, "For Navigation shake, press \\ in Roblox once. The reel region is found "
                      "automatically; Auto detect saves it (start a reel within 20 seconds).")
         self.save_fisch()
+
+    def section(self, parent, title, note=None, first=False):
+        """A heading that starts a new group, with a line above it."""
+        from ymir.ui.app import window
+        if not first:
+            tk.Frame(parent, height=1, bg=window.App.BORDER).pack(fill="x", pady=(S(12), 0))
+        tk.Label(parent, text=title, font=(window.App.FONT, 11, "bold"), fg=window.App.TEXT, bg=window.App.CARD,
+                 anchor="w").pack(fill="x", pady=(S(10), S(0 if note else 4)))
+        if note:
+            tk.Label(parent, text=note, font=(window.App.FONT, 8), fg=window.App.SUB, bg=window.App.CARD,
+                     anchor="w").pack(fill="x", pady=(0, S(6)))
 
     def show_fisch(self):
         key = self.v_family.get()
@@ -144,7 +189,7 @@ class FischTab:
         cfg = fisch_settings()
         for key, var in self.fisch_vars.items():
             text = var.get().strip()
-            if key in ("nav", "rod", "setup", "rodtype", "music", "detect"):
+            if key in ("nav", "rod", "setup", "rodtype", "music", "sword", "special_key", "detect", "custom_rod"):
                 cfg[key] = text
                 continue
             try:
@@ -156,14 +201,46 @@ class FischTab:
             self.detect_title.configure(text="Reel / Shake detection" if cfg["rodtype"] == BLACKFAIRY
                                         else "Notes / SHAKE detection")
         for widget in self.music_row:       # only Pinion's Aria has this one
-            widget.grid() if cfg["rodtype"] == ARIA else widget.grid_remove()
+            widget.grid() if cfg["rodtype"] == ARIA and cfg["custom_rod"] == "Off" else widget.grid_remove()
+        for widget in self.sword_row:       # only Blackfairy has this one
+            widget.grid() if cfg["rodtype"] == BLACKFAIRY and cfg["custom_rod"] == "Off" else widget.grid_remove()
         self.fisch_region.configure(
             text="Reel region: {}".format(
                 "selected" if cfg["region"] else "automatic"))
+        if self.rod_note is not None:
+            name = cfg["custom_rod"]
+            on = name != custom_rods.OFF
+            self.rod_note.configure(text=f"'{name}' is in use, so Rod type above is ignored." if on
+                                    else "Off. Pick a rod, or make one with New rod.")
+            for button in self.rod_buttons:
+                button.set_enabled(on)
         if cfg != settings.get("fisch"):
             settings["fisch"] = cfg
             save_stats()
             self.app.update_outline()
+
+    def edit_rod(self, name):
+        from ymir.ui.custom_rods_window import CustomRodWindow
+
+        def saved(new):
+            self.fisch_vars["custom_rod"].set(new)
+            self.say("Custom rod saved", good=True)
+
+        CustomRodWindow(self, name, saved)
+
+    def edit_picked_rod(self):
+        name = self.fisch_vars["custom_rod"].get()
+        if name not in custom_rods.rod_names():
+            return self.say("Pick a custom rod first.")
+        self.edit_rod(name)
+
+    def delete_picked_rod(self):
+        name = self.fisch_vars["custom_rod"].get()
+        if name not in custom_rods.rod_names():
+            return self.say("Pick a custom rod first.")
+        if messagebox.askyesno("Delete rod", f"Delete the custom rod '{name}'?", parent=self):
+            custom_rods.delete_rod(name)
+            self.fisch_vars["custom_rod"].set(custom_rods.OFF)
 
     def auto_region(self):
         """Hide the window and watch the screen for up to 20 s until a reel bar shows up."""

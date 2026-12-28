@@ -200,6 +200,19 @@ def glyph_icon(kind, color_hex, px):
             stroke([(6, 7), (7.2, 20), (16.8, 20), (18, 7)])
             stroke([(10.2, 11), (10.2, 16)])
             stroke([(13.8, 11), (13.8, 16)])
+        elif kind.startswith("rod_"):                             # a fishing rod with a small badge
+            stroke([(2.5, 21.5), (19, 3)])                          # the rod
+            cv2.line(mask, P(2.5, 21.5), P(6, 17.6), 255, int(thick * 1.7), cv2.LINE_AA)   # grip
+            cv2.circle(mask, P(9.2, 17.2), int(2.1 * u), 255, int(thick * 0.8), cv2.LINE_AA)  # reel
+            stroke([(19, 3), (20.5, 9.5), (20.5, 10.5), (19.4, 11.7), (18.1, 10.8)])        # line, hook
+            if kind != "rod_delete":
+                cv2.circle(mask, P(17.5, 17.8), int(6.2 * u), 0, -1, cv2.LINE_AA)     # room for the badge
+            if kind == "rod_new":
+                stroke([(17.5, 14), (17.5, 21.6)])
+                stroke([(13.7, 17.8), (21.3, 17.8)])
+            elif kind == "rod_edit":                                # a little pencil
+                stroke([(13.4, 22), (14.2, 18.8), (20, 13), (22.5, 15.5), (16.7, 21.3)], True)
+                stroke([(18.3, 14.7), (20.8, 17.2)])
         elif kind == "list":                                      # three rows, each with a dot
             for y in (6.5, 12, 17.5):
                 stroke([(4.5, y), (4.6, y)])
@@ -213,10 +226,21 @@ def glyph_icon(kind, color_hex, px):
             band = end - d * 3.6
             stroke([tip, shoulder + p * w, end + p * w, end - p * w, shoulder - p * w], True)
             stroke([band + p * w, band - p * w])
+        cross = None
+        if kind == "rod_delete":                                    # a red X over the rod
+            cross = np.zeros_like(mask)
+            for a, z in (((8, 7), (17, 16)), ((17, 7), (8, 16))):
+                cv2.line(cross, P(*a), P(*z), 255, int(thick * 1.1), cv2.LINE_AA)
+            mask[cv2.dilate(cross, np.ones((int(2 * u) | 1,) * 2, np.uint8)) > 0] = 0
+            cross = cv2.resize(cross, (px, px), interpolation=cv2.INTER_AREA)
         mask = cv2.resize(mask, (px, px), interpolation=cv2.INTER_AREA)
         r, g, b = (int(color_hex[i:i + 2], 16) for i in (1, 3, 5))
         img = np.zeros((px, px, 4), np.uint8)
         img[..., 0], img[..., 1], img[..., 2], img[..., 3] = b, g, r, mask
+        if cross is not None:
+            red = cross > mask
+            img[red, :3] = (113, 113, 248)
+            img[..., 3] = np.maximum(mask, cross)
         ok, buf = cv2.imencode(".png", img)
         photo = tk.PhotoImage(data=base64.b64encode(buf.tobytes())) if ok else None
         if photo is not None:

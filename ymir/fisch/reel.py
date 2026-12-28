@@ -10,7 +10,7 @@ from ymir.asset_data import image_conf
 from ymir.events import log
 from ymir.fisch.wiki import _ocr_words
 from ymir.macros.files import CUSTOM_IMG_THRESHOLD, picture_path
-from ymir.paths import fisch_path
+from ymir.paths import asset_path, fisch_path
 from ymir.vision import _any_size_match, relax
 
 
@@ -259,8 +259,10 @@ def load_note_shapes():
     """The note pictures, if there are any, as grey shapes cropped to the note."""
     out = []
     for name in NOTE_PICTURES:
-        path = picture_path(name)
+        path = picture_path(name)       # your own or the macro's, else the one that comes with ymir
         if not path:
+            path = asset_path(os.path.join("fisch", "pinions_aria", name))
+        if not os.path.isfile(path):
             continue
         img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_UNCHANGED)
         if img is None:
@@ -317,6 +319,8 @@ def _save_later(path, img):
 class NoteChaser:
     """Follows the falling notes and moves the bar under them one after another.
     All notes fall at about the same speed, so that speed is learnt and used for every note."""
+    bird = True                 # skip what rides on the fish marker
+    folder = "aria_debug"
 
     def __init__(self):
         self.tracks, self.goal, self.looked_at = [], None, 0.0
@@ -348,7 +352,7 @@ class NoteChaser:
         old, self.tracks = self.tracks, []
         for x, y, w, h in found:
             # the bird that rides on the fish marker has the same colours: leave it out
-            if abs(x - fish_x) < width * 0.06 and y + h / 2 > zone_h - width * 0.11:
+            if self.bird and abs(x - fish_x) < width * 0.06 and y + h / 2 > zone_h - width * 0.11:
                 continue
             near = []
             for t in old:       # compare with where each note should be by now
@@ -384,7 +388,7 @@ class NoteChaser:
             return
         self.saved, self.saved_at = self.saved + 1, now
         try:
-            folder = fisch_path("aria_debug")
+            folder = fisch_path(self.folder)
             os.makedirs(folder, exist_ok=True)
             shot = pic.copy()
             for x, y, w, h in found:
@@ -400,6 +404,10 @@ class NoteChaser:
                 if t["seen"] >= (2 if self.fall else 3)
                 and t["y"] - t["y0"] >= width * (0.004 if self.fall else 0.01) and t["vy"] > 0
                 and (not self.fall or 0.6 * self.fall <= t["vy"] <= 1.6 * self.fall)]
+
+    def shown(self, now, width, zone_h):
+        """What the overlay draws."""
+        return self.falling(width)
 
     def aim(self, now, fish_x, bar_w, width, zone_h):
         """Where the bar should go: under the next note it can still reach, otherwise on the fish."""

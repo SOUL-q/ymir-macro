@@ -5,11 +5,13 @@ import math
 import time
 import tkinter as tk
 
+from ymir.fisch.test_overlay import test_overlay_on
 from ymir.config import BASE_HEIGHT, IS_WIN
 from ymir.control import running
 from ymir.engine import config_main_loot
 from ymir.fisch.bar_finder import _reel_state, fisch_settings, reel_status_text, sim_spot
 from ymir.fisch.blackfairy import BLACKFAIRY
+from ymir.fisch.halibut import HALIBUT, mark_zone
 from ymir.fisch.reel import ARIA, REEL_DEFAULT_AREA, note_zone
 from ymir.macros.files import custom_macro_is_fisch, family_items, is_custom
 from ymir.monitors import macro_monitor_rect
@@ -52,8 +54,11 @@ class OverlayMixin:
         self.overlay_colours()
         cfg = fisch_settings()
         key = settings.get("family", "")
-        frame, sim = bool(settings.get("debug")), cfg["sim"] == "On"
-        saved = None if cfg["rodtype"] == BLACKFAIRY and cfg["detect"] == "Pictures" else cfg["region"]
+        testing = test_overlay_on()      # shows both, whatever their own switches say
+        frame, sim = testing or bool(settings.get("debug")), testing or cfg["sim"] == "On"
+        custom = cfg["custom_rod"] != "Off"
+        saved = (None if not custom and cfg["rodtype"] == BLACKFAIRY and cfg["detect"] == "Pictures"
+                 else cfg["region"])
         region = saved or _reel_state.get("region")
         frame = frame and bool(region)  # no corner marks round a spot that is only a guess
         if sim and not region:          # not found yet: place it by the usual spot
@@ -62,7 +67,7 @@ class OverlayMixin:
                 and custom_macro_is_fisch(key)):
             self.clear_outline()
             return
-        music = cfg["rodtype"] == ARIA and cfg["music"] == "On"
+        music = not custom and (cfg["rodtype"] == HALIBUT or (cfg["rodtype"] == ARIA and cfg["music"] == "On"))
         left, top, width, height = macro_monitor_rect(self.root)
         k = height / BASE_HEIGHT        # everything drawn here is designed for a 1080p screen
         shown = (region, music, cfg["rodtype"], frame, sim, cfg["sim_pos"], settings.get("monitor"), width, height)
@@ -177,6 +182,7 @@ class OverlayMixin:
             rounded_rect(self.outline_hud, 0, 0, hud_w - 1, hud_h - 1, n(window_mod.App.R_TILE + 2), fill="",
                          outline=self.PURPLE)
             self.outline_hud.design, self.outline_hud.k = design, k
+            self.outline_hud.bang = not custom and cfg["rodtype"] == HALIBUT
             self.outline_hud.addtag_all("back")
             hide_from_capture(self.outline_hud.master)
 
@@ -193,11 +199,11 @@ class OverlayMixin:
         self.outline_marks = (marks, x, y, w, h)
         self.hud_shown = None
         if sim:
-            self.hud_tick(self.outline_hud, cfg["rodtype"] == ARIA, music)
+            self.hud_tick(self.outline_hud, cfg["rodtype"] == ARIA and cfg["custom_rod"] == "Off", music)
 
         self.outline_notes = None
         if frame and music and IS_WIN:  # needs a see-through window
-            _zx, zy, _zw, zh = note_zone(region)
+            _zx, zy, _zw, zh = (mark_zone if cfg["rodtype"] == HALIBUT else note_zone)(region)
             nh = max(1, int(height * zh / 100))
             win = window(self.CLEAR, 1.0)
             cv = tk.Canvas(win, width=w, height=nh, bg=self.CLEAR, highlightthickness=0, bd=0)
@@ -391,11 +397,19 @@ class OverlayMixin:
         if music:                       # a lane where each note sits by how close it is to landing
             cv.create_line(left, 96, left + span, 96, fill=self.PURPLE, tags="live")
             waiting = _reel_state.get("notes", []) if live else []
+            bang = getattr(cv, "bang", False)      # Halibut Harpoon: "!" marks, not music notes
+            blue = "#3b8cff"
             if waiting:             # ring where the next one will land
                 first = left + max(waiting, key=lambda n: n[1])[0] * span
-                cv.create_oval(first - 7, 91, first + 7, 101, outline=self.PINK, width=2, tags="live")
+                cv.create_oval(first - 7, 91, first + 7, 101, outline=blue if bang else self.PINK, width=2, tags="live")
             for note in waiting:
                 nx, ny = left + note[0] * span, 68 + 26 * max(0.0, min(1.0, note[1]))
+                if bang:        # a blue circle with a dark "!", like the one in the game
+                    cv.create_oval(nx - 6, ny - 6, nx + 6, ny + 6, fill=blue, outline="", tags="live")
+                    cv.create_line(nx, ny - 4, nx, ny + 1, fill=self.GLASS, width=2, tags="live")
+                    cv.create_rectangle(nx - 1, ny + 3, nx + 1, ny + 5, fill=self.GLASS, outline="",
+                                        tags="live")
+                    continue
                 cv.create_oval(nx - 5, ny - 4, nx + 3, ny + 3, fill=self.PINK, outline="", tags="live")
                 cv.create_line(nx + 3, ny, nx + 3, ny - 11, fill=self.PINK, width=2, tags="live")
 

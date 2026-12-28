@@ -164,6 +164,7 @@ class App(OverlayMixin,
 
     def rebuild_ui(self):
         """Rebuild every widget in the new theme and put back what was on screen."""
+        from ymir.ui import animation
         from ymir.ui import titlebar
         r = self.root
         self.disarm_reset()
@@ -219,7 +220,7 @@ class App(OverlayMixin,
         r.geometry(geo)         # same size and place as before (the log takes up any difference)
         titlebar.style_title_bar(r, self.BG)     # (this also lets Tk paint everything once, still unseen)
         try:
-            r.attributes("-alpha", 1.0)
+            r.attributes("-alpha", animation.SHOWN)
         except tk.TclError:
             pass
         self.keep_settings_on_top()      # (debounced: one single lift, no flicker)

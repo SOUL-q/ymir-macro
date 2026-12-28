@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.2.5
+
+### Fisch mode
+- **Blackfairy** now plays its extra sword minigame, pressing F at the middle hole
+- Added **Special move Keybind**: choose which key the sword minigame presses (F by default)
+- **Do music minigame** is now On by default
+- **Test overlay** (Debug section): watches the reel and shows the overlay and simulation without clicking
+- The Overlay section is now called **Debug**
+- Added the **Halibut Harpoon** rod type: reads the reel by colour and catches the "!" marks
+- Added **Custom rods** (Advanced settings): teach a rod by picking colours or using pictures
+- The Fisch settings are split into clearer sections and sit above Overlay
+- New order in the Rod type list; Dreambreaker, Requiem and Darkheart are marked "Untested"
+
 ## v2.2.4
 
 ### Fisch mode
@@ -20,7 +33,7 @@
 - "Mini bar position" moved under Compact mode and only shows while it is on
 
 ## Coming soon
-- **Halibut Harpoon** and **Lullaby** rod type macros
+- **Lullaby** rod type macro
 
 ## v2.2.3
 

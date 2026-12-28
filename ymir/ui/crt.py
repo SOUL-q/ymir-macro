@@ -19,22 +19,33 @@ def crt_glass(master, w, h, screen, radius):
     def bgr(colour):
         return np.array([int(colour[i:i + 2], 16) for i in (5, 3, 1)], np.float32)
 
-    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
-    nx, ny = x / (w - 1) * 2 - 1, y / (h - 1) * 2 - 1
+    # the shading is smooth, so it is worked out small and stretched (quick at any window size)
+    sw, sh = min(w, 160), min(h, 160)
+    nx = (np.arange(sw, dtype=np.float32) + 0.5) / sw * 2 - 1
+    ny = ((np.arange(sh, dtype=np.float32) + 0.5) / sh * 2 - 1)[:, None]
     light = 1.22 - 0.30 * nx ** 4 - 0.30 * ny ** 4 - 0.12 * (nx ** 2 + ny ** 2)
-    light *= np.where(y.astype(int) % 3 == 0, 0.72, 1.0)              # scanlines
-    img = bgr(screen) * light[..., None]
-    img += (7 * np.clip(1 - (nx + 0.45) ** 2 - ((ny + 1) * 1.5) ** 2, 0, 1))[..., None]  # glare
-    # signed distance to the (rounded) outline, smoothed over one pixel
+    glare = 7 * np.clip(1 - (nx + 0.45) ** 2 - ((ny + 1) * 1.5) ** 2, 0, 1)
+    img = cv2.resize(bgr(screen) * light[..., None], (w, h))
+    img[::3] *= 0.72                                                   # scanlines
+    img += cv2.resize(glare, (w, h))[..., None]
+
+    # the rim and rounded corners: signed distance to the outline, only along the four edges
     r = min(radius, w // 2, h // 2)
-    qx = np.abs(x - (w - 1) / 2) - ((w - 1) / 2 - r)
-    qy = np.abs(y - (h - 1) / 2) - ((h - 1) / 2 - r)
-    dist = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0) - r
-    edge = np.clip(1 - np.abs(dist + (1 if r else 0)), 0, 1)[..., None]
-    img = img * (1 - edge) + bgr(_mix(screen, App.TEXT, 0.16)) * edge
-    inside = np.clip(0.5 - dist, 0, 1)[..., None] if r else 1
-    img = img * inside + bgr(App.CARD) * (1 - inside)
-    png = cv2.imencode(".png", np.clip(img, 0, 255).astype(np.uint8))[1]
+    rim, outside = bgr(_mix(screen, App.TEXT, 0.16)), bgr(App.CARD)
+    m = min(r + 3, (h + 1) // 2, (w + 1) // 2)
+    for y0, y1, x0, x1 in ((0, m, 0, w), (h - m, h, 0, w), (m, h - m, 0, m), (m, h - m, w - m, w)):
+        if y1 <= y0 or x1 <= x0:
+            continue
+        qx = np.abs(np.arange(x0, x1, dtype=np.float32) - (w - 1) / 2) - ((w - 1) / 2 - r)
+        qy = np.abs(np.arange(y0, y1, dtype=np.float32)[:, None] - (h - 1) / 2) - ((h - 1) / 2 - r)
+        dist = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0) - r
+        edge = np.clip(1 - np.abs(dist + (1 if r else 0)), 0, 1)[..., None]
+        part = img[y0:y1, x0:x1]
+        part[:] = part * (1 - edge) + rim * edge
+        if r:
+            inside = np.clip(0.5 - dist, 0, 1)[..., None]
+            part[:] = part * inside + outside * (1 - inside)
+    png = cv2.imencode(".png", np.clip(img, 0, 255).astype(np.uint8), [cv2.IMWRITE_PNG_COMPRESSION, 1])[1]
     return tk.PhotoImage(master=master, data=base64.b64encode(png.tobytes()))
 
 
@@ -54,9 +65,10 @@ class CrtScreen(ScaledCanvas):
         self.offset = 0                 # rows scrolled up from the newest one
         self.max_offset = 0
         self.back = self.cursor = self.job = self.blink_job = None
+        self.glass_size = self.resize_job = None
         self.cursor_on = True
         self.drag_y = 0
-        self.bind("<Configure>", lambda _e: self._resize())
+        self.bind("<Configure>", lambda _e: self._resize_soon())
         self.bind("<MouseWheel>", lambda e: self.scroll(3 if e.delta > 0 else -3))
         self.bind("<Button-4>", lambda _e: self.scroll(3))
         self.bind("<Button-5>", lambda _e: self.scroll(-3))
@@ -92,10 +104,10 @@ class CrtScreen(ScaledCanvas):
             self.job = self.after_idle(self._draw)
 
     def _stop(self):
-        for job in (self.job, self.blink_job):
+        for job in (self.job, self.blink_job, self.resize_job):
             if job:
                 self.after_cancel(job)
-        self.job = self.blink_job = None
+        self.job = self.blink_job = self.resize_job = None
 
     def _blink(self):
         self.cursor_on = not self.cursor_on
@@ -103,12 +115,22 @@ class CrtScreen(ScaledCanvas):
             self.itemconfigure(self.cursor, state="normal" if self.cursor_on else "hidden")
         self.blink_job = self.after(self.BLINK_MS, self._blink)
 
+    def _resize_soon(self):
+        """While an edge is being dragged, wait for a pause before painting the glass again."""
+        if self.back is None:
+            self._resize()
+            return
+        if self.resize_job:
+            self.after_cancel(self.resize_job)
+        self.resize_job = self.after(40, self._resize)
+
     def _resize(self):
         """Paint the glass (only when the size changes)."""
+        self.resize_job = None
         w, h = self.winfo_width(), self.winfo_height()
-        if w < 8 or h < 8:
-            return
-
+        if w < 8 or h < 8 or (w, h) == self.glass_size:
+            return                      # only moved, or shown again: keep the picture
+        self.glass_size = (w, h)
         self.back = crt_glass(self, S(w), S(h), self.screen, S(self.RADIUS))
         self._schedule()
 

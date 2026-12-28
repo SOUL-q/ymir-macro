@@ -1,12 +1,20 @@
 """ymir: ui.animation."""
+import ctypes
 import re
+import time
 import tkinter as tk
 
+from ymir.config import IS_WIN
 from ymir.preferences import settings
 from ymir.stats_store import full_height, save_windows
 from ymir.themes import ANIM_SPEEDS
 from ymir.ui.scaling import S
 from ymir.ui.titlebar import retitle_window
+
+
+# "Fully visible". On Windows, Tk drops the window's layered style at exactly 1.0, which makes
+# the whole window repaint (a flash), so stay a hair under: it looks the same.
+SHOWN = 0.999 if IS_WIN else 1.0
 
 
 def prepare_window(win):
@@ -44,7 +52,69 @@ def _win_pos(win):
     return int(m.group(1).replace("+-", "-")), int(m.group(2).replace("+-", "-"))
 
 
-def reveal_window(win, steps=9, delay=14, rise=14):
+def _fine_timer(on):
+    """Windows rounds short waits up to about 16 ms, which makes frames uneven: ask for 1 ms
+    while something is moving (every "on" is matched by one "off")."""
+    if IS_WIN:
+        try:
+            winmm = ctypes.windll.winmm
+            (winmm.timeBeginPeriod if on else winmm.timeEndPeriod)(1)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def speed():
+    return ANIM_SPEEDS[settings["anim_speed"]]
+
+
+def tween(widget, ms, frame, done=None):
+    """Call frame(t) with t going 0..1 over `ms` milliseconds of real time, so a late frame is
+    made up for and the animation always lasts the same. Then done()."""
+    root, start = widget._root(), time.perf_counter()      # outlives a closing window
+
+    def step():
+        t = min(1.0, (time.perf_counter() - start) * 1000.0 / max(1.0, ms))
+        try:
+            if not widget.winfo_exists():
+                _fine_timer(False)
+                return
+            frame(t)
+        except tk.TclError:
+            _fine_timer(False)
+            return
+        if t < 1.0:
+            root.after(8, step)
+        else:
+            _fine_timer(False)
+            if done:
+                done()
+    _fine_timer(True)
+    step()
+
+
+def cover_redraw(win):
+    """The window just jumped to another size: hide it while Tk repaints it piece by piece,
+    then fade it back in, finished."""
+    if win.__dict__.get("_covered"):
+        return
+    win.__dict__["_covered"] = True
+
+    def show():
+        def done():
+            win.__dict__["_covered"] = False
+        try:
+            win.update_idletasks()          # lay out and paint, still unseen
+        except tk.TclError:
+            return
+        tween(win, 110, lambda t: win.attributes("-alpha", min(t, SHOWN)), done)
+    try:
+        win.attributes("-alpha", 0.0)
+        win.after(60, show)
+    except tk.TclError:
+        win.__dict__["_covered"] = False
+
+
+def reveal_window(win, rise=14):
     """Show a window that is completely built. It is mapped while still fully transparent, Tk lays
     it out and paints it (all the <Configure> re-wrapping happens now, unseen), and only then it
     fades in - so it appears finished instead of flashing white / jumping into place.
@@ -58,25 +128,15 @@ def reveal_window(win, steps=9, delay=14, rise=14):
     if win.__dict__.get("_tb_bound"):
         retitle_window(win)              # the frame exists now: dark title bar before it fades in
     anim = animations_on()
-    if not anim:                         # animations off: the plain quick fade, no gliding
-        steps, delay, rise = 6, 12, 0
-    else:
-        delay = round(delay * ANIM_SPEEDS[settings["anim_speed"]])
-    pos = _win_pos(win) if isinstance(win, tk.Toplevel) and rise else None
+    ms = 190 * speed() if anim else 70         # animations off: a plain quick fade, no gliding
+    pos = _win_pos(win) if isinstance(win, tk.Toplevel) and rise and anim else None
 
-    def step(i=1):
-        try:
-            if not win.winfo_exists():
-                return
-            k = _ease_out(min(1.0, i / steps)) if anim else min(1.0, i / steps)
-            win.attributes("-alpha", k)
-            if pos:
-                win.geometry(f"+{pos[0]}+{pos[1] + round(rise * (1 - k))}")
-        except tk.TclError:
-            return
-        if i < steps:
-            win.after(delay, step, i + 1)
-    step()
+    def frame(t):
+        k = _ease_out(t) if anim else t
+        win.attributes("-alpha", min(k, SHOWN))
+        if pos:
+            win.geometry(f"+{pos[0]}+{pos[1] + round(rise * (1 - k))}")
+    tween(win, ms, frame)
 
 
 def size_window(win, w, h, x, y):
@@ -166,30 +226,18 @@ def remember_window(win, key, keep=("x", "y", "w", "h")):
     win.bind("<Destroy>", on_destroy, add="+")
 
 
-def fade_close(win, steps=5, delay=12):
+def fade_close(win):
     """Fade a window out, then destroy it (use instead of win.destroy() for a close button)."""
     if getattr(win, "_closing", False):
         return
     win._closing = True
-    if not animations_on():              # animations off: close right away
+
+    def close():
         try:
             win.destroy()
         except tk.TclError:
             pass
+    if not animations_on():              # animations off: close right away
+        close()
         return
-
-    def step(i=1):
-        try:
-            if not win.winfo_exists():
-                return
-            win.attributes("-alpha", max(0.0, 1 - i / steps))
-        except tk.TclError:
-            return
-        if i < steps:
-            win.after(delay, step, i + 1)
-        else:
-            try:
-                win.destroy()
-            except tk.TclError:
-                pass
-    step()
+    tween(win, 120 * speed(), lambda t: win.attributes("-alpha", min(1 - t, SHOWN)), close)

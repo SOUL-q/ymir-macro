@@ -14,7 +14,7 @@ from ymir.ui import scaling
 COLLAPSED_H = 56          # height of the strip that stays visible when a window is collapsed
 
 
-def _animate_height(win, h0, h1, done=None, steps=10, delay=14):
+def _animate_height(win, h0, h1, done=None):
     """Smoothly change the window height (width and place stay) from h0 to h1."""
     from ymir.ui import animation
     try:
@@ -28,19 +28,11 @@ def _animate_height(win, h0, h1, done=None, steps=10, delay=14):
     except tk.TclError:
         return
 
-    def step(i=1):
-        try:
-            if not win.winfo_exists():
-                return
-            k = animation._ease_out(min(1.0, i / steps))
-            win.geometry(f"{w}x{max(1, round(h0 + (h1 - h0) * k))}")
-        except tk.TclError:
-            return
-        if i < steps:
-            win.after(delay, step, i + 1)
-        elif done:
-            done()
-    step()
+    def frame(t):
+        # eases in and out, so it does not start with a jump
+        k = t * t * (3 - 2 * t)
+        win.geometry(f"{w}x{max(1, round(h0 + (h1 - h0) * k))}")
+    animation.tween(win, 200 * animation.speed(), frame, done)
 
 
 def toggle_collapse(win):
@@ -71,7 +63,7 @@ def toggle_collapse(win):
                     log(f"Error: collapse - {type(e).__name__}: {e}")
                 finally:
                     st["busy"] = False
-            _animate_height(win, st["h"], COLLAPSED_H, collapsed, steps=12, delay=12)
+            _animate_height(win, st["h"], COLLAPSED_H, collapsed)
         else:
             win.title(st["title"])
             win.maxsize(*st["max"])                  # so the window is allowed to grow again
@@ -85,7 +77,7 @@ def toggle_collapse(win):
                     pass
                 st["on"] = False
                 st["busy"] = False
-            _animate_height(win, win.winfo_height(), st["h"], expanded, steps=12, delay=12)
+            _animate_height(win, win.winfo_height(), st["h"], expanded)
     except Exception as e:  # noqa: BLE001
         try:
             win.__dict__["_col"]["busy"] = False
@@ -182,9 +174,16 @@ def _build_collapsed_strip(win, st):
 def _unminimize(win):
     """The minimize button was pressed: bring the window straight back and collapse it."""
     try:
-        if win.winfo_exists() and win.state() == "iconic":
+        if not (win.winfo_exists() and win.state() == "iconic"):
+            return
+        from ymir.ui import animation
+        win.attributes("-alpha", 0.0)       # restored unseen, so the full window never flashes up
+        try:
             win.deiconify()
-            toggle_collapse(win)
+            toggle_collapse(win)            # puts the cover on
+            win.update_idletasks()
+        finally:
+            win.attributes("-alpha", animation.SHOWN)
     except Exception:  # noqa: BLE001
         pass
 
@@ -198,6 +197,15 @@ if IS_WIN:
     _U32.SetWindowLongW.restype = ctypes.c_long
     _U32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                   ctypes.c_int, ctypes.c_int, wintypes.UINT]
+
+
+def _no_transitions(win):
+    """No Windows minimize / maximize animation: it stretches a picture of the window while Tk
+    is still redrawing it, which looks like flicker."""
+    hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+    if hwnd:
+        off = ctypes.c_int(1)           # 3 = DWMWA_TRANSITIONS_FORCEDISABLED
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 3, ctypes.byref(off), ctypes.sizeof(off))
 
 
 def _enable_collapse(win):
@@ -281,6 +289,7 @@ def style_title_bar(root, bg_hex):
     try:
         root.update()
         _dwm_title_colors(root, bg_hex)
+        _no_transitions(root)
     except Exception:
         pass
     try:

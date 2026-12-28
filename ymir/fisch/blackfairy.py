@@ -9,7 +9,7 @@ from ymir.events import log
 from ymir.fisch.bar_finder import fisch_settings
 from ymir.fisch.levels import screen_box
 from ymir.fisch.reel import _save_later
-from ymir.macros.files import builtin_dir, pack_file
+from ymir.macros.files import pack_file
 from ymir.paths import asset_path, fisch_path, override_path
 from ymir.preferences import settings
 from ymir.vision import debug_note
@@ -45,9 +45,7 @@ _bf_track_seen = False              # was blackfairy_reel.png itself found?
 def blackfairy_paths(name):
     """Every place a Blackfairy picture may be, best first."""
     return [override_path(name), pack_file("images", name),
-            os.path.join(builtin_dir(), "fisch_auto", "images", name),
-            os.path.join(builtin_dir(), "fisch_auto", "images", "blackfairy", name),
-            asset_path(os.path.join("fisch", name)), asset_path(name)]
+            asset_path(os.path.join("fisch", "blackfairy", name))]
 
 
 def blackfairy_picture(kind):
@@ -282,8 +280,8 @@ def _bfx_load(source):
 
 
 def _sword_png():
-    """The bytes of the built-in sword picture (image/fisch/blackfairy_sword.png)."""
-    with open(asset_path(os.path.join("fisch", "blackfairy_sword.png")), "rb") as f:
+    """The bytes of the built-in sword picture (image/fisch/blackfairy/blackfairy_sword.png)."""
+    with open(asset_path(os.path.join("fisch", "blackfairy", "blackfairy_sword.png")), "rb") as f:
         return f.read()
 
 

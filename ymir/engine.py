@@ -212,6 +212,7 @@ def macro_main():
     """The macro thread: run the picked macro (.ymir or .rec) as often as Settings > Macros > Repeat says."""
     from ymir import control
     from ymir.fisch import bar_finder
+    from ymir.fisch.test_overlay import run_test_overlay, test_overlay_on
     from ymir.macros import files as files_mod
     from ymir.macros import runtime
     from ymir import preferences
@@ -238,6 +239,8 @@ def macro_main():
                     f"to 1080p size (x{1 / events._scale:.2f}) so the images match")
             control.set_status("running")
             family = preferences.settings["family"]
+            if test_overlay_on():           # before anything that could click: setup and script
+                run_test_overlay(program)
             if files_mod.is_custom(family) and files_mod.custom_macro_is_fisch(family) and bar_finder.fisch_settings()["setup"] == "On":
                 fisch_auto_setup()
             while True:

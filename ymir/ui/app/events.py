@@ -5,6 +5,7 @@ import sys
 import time
 import tkinter as tk
 
+from ymir.fisch.test_overlay import test_overlay_on
 from ymir.config import IS_MAC, IS_WIN
 from ymir.control import running
 from ymir.engine import fmt_time
@@ -180,7 +181,7 @@ class EventsMixin:
     def debug_tick(self):
         """Show overlay: show / update / remove the outlines overlay (called from pump)."""
         state = (bool(settings.get("debug")), settings.get("family"), running(), str(fisch_settings()),
-                 str(_reel_state.get("region")), settings.get("monitor"))
+                 str(_reel_state.get("region")), settings.get("monitor"), settings.get("test_overlay"))
         try:
             if state != getattr(self, "outline_state", None):
                 self.update_outline()
@@ -191,7 +192,7 @@ class EventsMixin:
             self.clear_outline()                # no half-built overlay left on screen
             self.outline_state = state          # try again at the next change
         self.keep_overlay_on_top()
-        want = bool(settings.get("debug")) and running() and (IS_WIN or IS_MAC)
+        want = (bool(settings.get("debug")) or test_overlay_on()) and running() and (IS_WIN or IS_MAC)
         ov = getattr(self, "debug_overlay", None)
         if ov is not None:
             try:

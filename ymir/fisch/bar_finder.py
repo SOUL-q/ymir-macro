@@ -2,13 +2,19 @@
 import numpy as np
 import time
 
+from ymir.fisch.halibut import HALIBUT, find_harpoon
 from ymir.fisch.reel import ARIA, _column_edges, _reel_read, find_aria_bar
 from ymir.preferences import settings
 
 
 def find_any_bar(img, rodtype, fish, bars, tol, hint=None):
     """The chosen rod's detector first, then the other one."""
-    from ymir.fisch import blackfairy
+    from ymir.fisch import blackfairy, custom_rods
+    custom = custom_rods.selected_rod()
+    if custom:
+        return custom.find(img)
+    if rodtype == HALIBUT:
+        return find_harpoon(img)
     if rodtype == blackfairy.BLACKFAIRY:
         return blackfairy.find_blackfairy_bar(img, hint)
     white = lambda: find_reel_bar(img, fish, bars, tol)
@@ -76,13 +82,13 @@ def sim_spot(pos, left, top, width, height, w, h, gap):
 def fisch_settings():
     """The Macro tab's Fisch options, with defaults for anything missing or broken."""
     from ymir.fisch import blackfairy
-    out = {"nav": "Navigation", "shake_ms": 35.0, "cast": 1.0, "wait": 25.0, "rod": "1", "region": None, "setup": "On", "rodtype": "Normal", "music": "Off", "detect": "Standard", "sim": "On", "sim_pos": "Middle"}
+    out = {"nav": "Navigation", "shake_ms": 35.0, "cast": 1.0, "wait": 25.0, "rod": "1", "region": None, "setup": "On", "rodtype": "Normal", "music": "On", "sword": "On", "special_key": "F", "detect": "Standard", "sim": "On", "sim_pos": "Middle", "custom_rod": "Off"}
     saved = settings.get("fisch")
     if isinstance(saved, dict):
         for k, v in saved.items():
             if k in ("shake_ms", "cast", "wait") and isinstance(v, (int, float)):
                 out[k] = float(v)
-            elif k in ("nav", "rod", "setup", "rodtype", "music", "detect", "sim", "sim_pos") and isinstance(v, str):
+            elif k in ("nav", "rod", "setup", "rodtype", "music", "sword", "special_key", "detect", "sim", "sim_pos", "custom_rod") and isinstance(v, str):
                 out[k] = ARIA if v == "Crystal" else v
             elif k == "region" and isinstance(v, list) and len(v) == 4:
                 out[k] = v
